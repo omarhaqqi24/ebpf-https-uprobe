@@ -2,7 +2,7 @@
 
 This is a standalone dynamic HTTP module for the installed Ubuntu Nginx 1.24.0
 ABI. It reads and consumes metadata-only verdicts from the pinned
-`request_verdicts` BPF hash map. It never reads request body bytes.
+`request_verdicts_v2` BPF hash map. It never reads request body bytes.
 
 ## Correlation model
 
@@ -62,23 +62,20 @@ Load the module at top level and configure one shared map path inside `http`:
 load_module /usr/lib/nginx/modules/ngx_http_ebpf_waf_module.so;
 
 http {
-    ebpf_waf_verdict_map /sys/fs/bpf/ebpf-https-uprobe/request_verdicts;
+    ebpf_waf_verdict_map /sys/fs/bpf/ebpf-https-uprobe/request_verdicts_v2;
 
     server {
         listen 3501 ssl;
         # Existing TLS and OJS directives...
         ebpf_waf_mode observe;
         ebpf_waf_on_verdict_unavailable allow;
-        ebpf_waf_block_signatures TRAVERSAL_RAW TRAVERSAL_XML_ENTITY;
-    }
+            }
 }
 ```
 
 The default mode is `observe`; it logs the decision and always allows the
 request. `reject` returns HTTP 403 only for a reliable, complete malicious
-verdict whose first signature is in the configured blocking set. The initial
-set is traversal raw and XML entity. `FILE_NAME_TAG` is intentionally not a
-blocking signature.
+verdict whose matched rule has action `block`. Rule actions come from each YAML file: `detect` records a match and `block` requests rejection in `reject` mode. The `observe` mode logs would-block decisions without rejecting.
 
 `ebpf_waf_on_verdict_unavailable` accepts `allow` or `deny`. In `observe` mode
 the request always continues. In `reject` mode `allow` avoids outages but lets
@@ -91,7 +88,7 @@ unsupported. The module defaults to `allow`.
 The detector accepts `-verdict-map` and `-nginx-group` flags (or
 `EBPF_WAF_VERDICT_MAP` and `EBPF_WAF_NGINX_GROUP` before privilege escalation).
 By default it pins at
-`/sys/fs/bpf/ebpf-https-uprobe/request_verdicts`, sets the map file to
+`/sys/fs/bpf/ebpf-https-uprobe/request_verdicts_v2`, sets the map file to
 `root:www-data` mode `0660`, and makes the dedicated parent directory
 traversable by that group. The detector owns map creation and expiration
 cleanup. Workers open the pinned map at startup and retry once per second on
@@ -103,9 +100,11 @@ file restricted to the Nginx worker group.
 
 The map key is 24 bytes: `u32 tgid`, `u32 pad`, `u64 ssl`, `u64 sequence`;
 sequence zero is reserved for the per-connection latest-verdict slot. The
-value is 40 bytes: `u32 status`, `u32 first_signature`, `u64 updated_ns`,
-`u64 expires_ns`, then four `u32` fields for correlation, inspection, tracking,
-and diagnostic flags. Entries expire after five minutes and are also deleted
+value is 48 bytes: `u32 status`, `u32 matched_rules`, `u32 blocking_rules`,
+`u32 ABI padding`, `u64 updated_ns`, `u64 expires_ns`, then four `u32` fields
+for correlation, inspection, tracking, and diagnostic flags. Rule action is
+already reflected in the blocking-rule bitset; Nginx does not parse signature
+or vulnerability names. Entries expire after five minutes and are also deleted
 on Nginx lookup. `SSL_free()` intentionally does not delete completed entries.
 Failed map updates are counted and never converted into a clean verdict.
 

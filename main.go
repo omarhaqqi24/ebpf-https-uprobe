@@ -99,14 +99,16 @@ type RequestVerdictKey struct {
 }
 
 type RequestVerdictValue struct {
-	Status         uint32
-	FirstSignature uint32
-	UpdatedNS      uint64
-	ExpiresNS      uint64
-	Correlation    uint32
-	Inspection     uint32
-	Tracking       uint32
-	Flags          uint32
+	Status        uint32
+	MatchedRules  uint32
+	BlockingRules uint32
+	Pad           uint32
+	UpdatedNS     uint64
+	ExpiresNS     uint64
+	Correlation   uint32
+	Inspection    uint32
+	Tracking      uint32
+	Flags         uint32
 }
 
 const verdictStatusMalicious uint32 = 2
@@ -297,7 +299,7 @@ func ruleNames(flags uint32) []string {
 func main() {
 	defaultMapPath := os.Getenv("EBPF_WAF_VERDICT_MAP")
 	if defaultMapPath == "" {
-		defaultMapPath = "/sys/fs/bpf/ebpf-https-uprobe/request_verdicts"
+		defaultMapPath = "/sys/fs/bpf/ebpf-https-uprobe/request_verdicts_v2"
 	}
 	defaultNginxGroup := os.Getenv("EBPF_WAF_NGINX_GROUP")
 	if defaultNginxGroup == "" {

@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -26,16 +24,26 @@ const (
 )
 
 type RuleFile struct {
-	ID            string `yaml:"id"`
-	Name          string `yaml:"name"`
-	Vulnerability string `yaml:"vulnerability"`
-	Description   string `yaml:"description"`
-	Enabled       *bool  `yaml:"enabled"`
-	Severity      string `yaml:"severity"`
-	Match         struct {
-		Scope *RuleScope `yaml:"scope"`
-	} `yaml:"match"`
-	Signatures []RuleSignature `yaml:"signatures"`
+	SchemaVersion      int                 `yaml:"schema_version"`
+	Tags               []string            `yaml:"tags"`
+	Action             RuleAction          `yaml:"action"`
+	ID                 string              `yaml:"id"`
+	Name               string              `yaml:"name"`
+	Vulnerability      string              `yaml:"vulnerability"`
+	Description        string              `yaml:"description"`
+	Enabled            *bool               `yaml:"enabled"`
+	Severity           string              `yaml:"severity"`
+	Match              RuleMatch           `yaml:"match"`
+	Signatures         []RuleSignature     `yaml:"signatures"`
+	CompiledExpression *CompiledExpression `yaml:"-"`
+}
+type RuleMatch struct {
+	Scope *RuleScope       `yaml:"scope"`
+	All   []RuleExpression `yaml:"all,omitempty"`
+	Any   []RuleExpression `yaml:"any,omitempty"`
+}
+type RuleAction struct {
+	Type string `yaml:"type"`
 }
 type RuleScope struct {
 	Type string `yaml:"type"`
@@ -46,13 +54,19 @@ type RuleSignature struct {
 	Pattern       string             `yaml:"pattern"`
 	CaseSensitive *bool              `yaml:"case_sensitive"`
 	Matcher       *StructuredMatcher `yaml:"matcher"`
+	Scope         *RuleScope         `yaml:"-"`
 }
 type StructuredMatcher struct {
-	Tokens []MatcherToken `yaml:"tokens"`
+	CaseSensitive *bool          `yaml:"case_sensitive,omitempty"`
+	Tokens        []MatcherToken `yaml:"tokens"`
 }
 type MatcherToken struct {
-	Literal *string      `yaml:"literal"`
-	Repeat  *RepeatToken `yaml:"repeat"`
+	Literal     *string          `yaml:"literal,omitempty"`
+	Repeat      *RepeatToken     `yaml:"repeat,omitempty"`
+	Wildcard    *RepeatToken     `yaml:"wildcard,omitempty"`
+	Optional    []MatcherToken   `yaml:"optional,omitempty"`
+	Alternation [][]MatcherToken `yaml:"alternation,omitempty"`
+	AnyOf       []MatcherToken   `yaml:"any_of,omitempty"`
 }
 type RepeatToken struct {
 	Chars []string `yaml:"chars"`
@@ -62,7 +76,6 @@ type RepeatToken struct {
 
 type runtimeSignature struct {
 	RuleIndex     uint32
-	VerdictMask   uint32
 	Enabled       uint8
 	CaseSensitive uint8
 	PatternLen    uint8
@@ -72,13 +85,16 @@ type runtimeSignature struct {
 type runtimeRule struct {
 	SignatureMask uint32
 	Enabled       uint8
-	Pad           [3]uint8
+	Action        uint8
+	ClauseCount   uint8
+	Pad           uint8
+	ClauseMasks   [maxExprClauses]uint32
 }
 type runtimeAutomatonTransition struct {
-	NextState uint32
-	Matches   uint32
-	Rules     uint32
-	Flags     uint32
+	NextState     uint32
+	Matches       uint32
+	Rules         uint32
+	BlockingRules uint32
 }
 type automatonNode struct {
 	next   map[byte]int
@@ -89,7 +105,6 @@ type automatonNode struct {
 var signatureLabels = map[uint32]string{}
 var ruleLabels = map[uint32]string{}
 var ruleSeverities = map[uint32]string{}
-var vulnerabilityName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error) {
 	signatureLabels = map[uint32]string{}
@@ -118,17 +133,42 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
 		}
-		var rule RuleFile
-		dec := yaml.NewDecoder(strings.NewReader(string(data)))
-		dec.KnownFields(true)
-		if err := dec.Decode(&rule); err != nil {
+		var marker struct {
+			SchemaVersion int `yaml:"schema_version"`
+		}
+		if err := yaml.Unmarshal(data, &marker); err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
 		}
-		var extra any
-		if err := dec.Decode(&extra); err == nil {
-			return nil, nil, nil, fmt.Errorf("%s: multiple YAML documents are not allowed", file)
-		} else if err != io.EOF {
-			return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
+		var rule RuleFile
+		if marker.SchemaVersion == 2 {
+			v2, compiled, err := decodeSchemaV2(data)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
+			}
+			rule = ruleFileFromSchemaV2(v2, compiled)
+		} else {
+			if marker.SchemaVersion != 0 && marker.SchemaVersion != 1 {
+				return nil, nil, nil, fmt.Errorf("%s: unsupported schema_version %d", file, marker.SchemaVersion)
+			}
+			dec := yaml.NewDecoder(strings.NewReader(string(data)))
+			dec.KnownFields(true)
+			if err := dec.Decode(&rule); err != nil {
+				return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
+			}
+			var extra any
+			if err := dec.Decode(&extra); err == nil {
+				return nil, nil, nil, fmt.Errorf("%s: multiple YAML documents are not allowed", file)
+			} else if err != io.EOF {
+				return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
+			}
+			if len(rule.Match.All) > 0 || len(rule.Match.Any) > 0 {
+				return nil, nil, nil, fmt.Errorf("%s: schema v1 does not support boolean groups; use schema v2", file)
+			}
+			for _, legacySig := range rule.Signatures {
+				if legacySig.Matcher != nil && (legacySig.Matcher.CaseSensitive != nil || matcherHasV2Tokens(legacySig.Matcher.Tokens)) {
+					return nil, nil, nil, fmt.Errorf("%s: new structured matcher operators require schema v2", file)
+				}
+			}
 		}
 		rule.ID = strings.TrimSpace(rule.ID)
 		rule.Name = strings.TrimSpace(rule.Name)
@@ -136,8 +176,20 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 		if rule.ID == "" || seenRules[rule.ID] {
 			return nil, nil, nil, fmt.Errorf("%s: id is empty or duplicated: %q", file, rule.ID)
 		}
-		if rule.Name == "" || !vulnerabilityName.MatchString(rule.Vulnerability) {
-			return nil, nil, nil, fmt.Errorf("%s: name is required and vulnerability must be a lowercase category slug", file)
+		if rule.Name == "" {
+			return nil, nil, nil, fmt.Errorf("%s: name is required", file)
+		}
+		if rule.SchemaVersion != 0 && rule.SchemaVersion != 1 && rule.SchemaVersion != 2 {
+			return nil, nil, nil, fmt.Errorf("%s: unsupported schema_version %d", file, rule.SchemaVersion)
+		}
+		if rule.SchemaVersion == 2 && rule.Action.Type != "detect" && rule.Action.Type != "block" {
+			return nil, nil, nil, fmt.Errorf("%s: schema v2 action.type must be detect or block", file)
+		}
+		if rule.SchemaVersion == 0 && rule.Action.Type == "" {
+			rule.Action.Type = "detect"
+		}
+		if rule.Action.Type != "detect" && rule.Action.Type != "block" {
+			return nil, nil, nil, fmt.Errorf("%s: action.type must be detect or block", file)
 		}
 		severity := strings.ToLower(strings.TrimSpace(rule.Severity))
 		if severity != "" && severity != "low" && severity != "medium" && severity != "high" && severity != "critical" {
@@ -147,12 +199,22 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 			return nil, nil, nil, fmt.Errorf("%s: enabled is required", file)
 		}
 		if rule.Match.Scope != nil {
-			sc := rule.Match.Scope
-			if (sc.Type != "http_header_value" && sc.Type != "http_body_parameter") || sc.Name == "" || len(sc.Name) > maxScopeName || !isASCII(sc.Name) {
-				return nil, nil, nil, fmt.Errorf("%s: scope must use a supported type and an ASCII name of 1..%d bytes", file, maxScopeName)
+			normalizeRuleScope(rule.Match.Scope)
+		}
+		for i := range rule.Signatures {
+			sc := rule.Signatures[i].Scope
+			if sc == nil {
+				sc = rule.Match.Scope
+				rule.Signatures[i].Scope = sc
 			}
-			if sc.Type == "http_header_value" {
-				sc.Name = strings.ToLower(sc.Name)
+			if rule.Signatures[i].Matcher != nil {
+				if sc == nil {
+					return nil, nil, nil, fmt.Errorf("%s: structured matcher requires a field scope", file)
+				}
+				if err := validateRuleScope(sc); err != nil {
+					return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
+				}
+				normalizeRuleScope(sc)
 			}
 		}
 		if len(rule.Signatures) == 0 || len(rule.Signatures) > maxRuntimeSignatures {
@@ -168,7 +230,11 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 		if !*rule.Enabled {
 			rr.Enabled = 0
 		}
+		if rule.Action.Type == "block" {
+			rr.Action = 1
+		}
 		localIDs := map[string]bool{}
+		signatureBase := uint32(len(runtimeSigs))
 		for _, item := range rule.Signatures {
 			sigID := strings.TrimSpace(item.ID)
 			if sigID == "" || localIDs[sigID] || seenSignatures[sigID] {
@@ -189,32 +255,11 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 						return nil, nil, nil, fmt.Errorf("%s: pattern must be ASCII", file)
 					}
 				}
-			} else if rule.Match.Scope == nil || len(item.Matcher.Tokens) == 0 {
+			} else if item.Scope == nil || len(item.Matcher.Tokens) == 0 {
 				return nil, nil, nil, fmt.Errorf("%s: structured matcher needs a field scope for %s", file, sigID)
 			} else {
-				for _, t := range item.Matcher.Tokens {
-					if (t.Literal == nil) == (t.Repeat == nil) {
-						return nil, nil, nil, fmt.Errorf("%s: token must define exactly one of literal or repeat", file)
-					}
-					if t.Literal != nil && (*t.Literal == "" || !isASCII(*t.Literal)) {
-						return nil, nil, nil, fmt.Errorf("%s: literal token must be non-empty ASCII", file)
-					}
-					if t.Repeat != nil {
-						rt := t.Repeat
-						if len(rt.Chars) == 0 || rt.Min == nil || *rt.Min < 0 {
-							return nil, nil, nil, fmt.Errorf("%s: repeat requires chars and non-negative min", file)
-						}
-						seen := map[byte]bool{}
-						for _, ch := range rt.Chars {
-							if len(ch) != 1 || ch[0] > 127 || seen[ch[0]] {
-								return nil, nil, nil, fmt.Errorf("%s: repeat chars must be distinct single-byte ASCII", file)
-							}
-							seen[ch[0]] = true
-						}
-						if rt.Max != nil && (*rt.Max < *rt.Min || *rt.Max > maxRepeatMax) {
-							return nil, nil, nil, fmt.Errorf("%s: repeat max must be >= min and <= %d", file, maxRepeatMax)
-						}
-					}
+				if err := validateMatcherTokens(item.Matcher); err != nil {
+					return nil, nil, nil, fmt.Errorf("%s: signature %s: %w", file, sigID, err)
 				}
 			}
 			if len(runtimeSigs) >= maxRuntimeSignatures {
@@ -227,7 +272,6 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 			sigIndex := uint32(len(runtimeSigs))
 			bit := uint32(1) << sigIndex
 			rs := runtimeSignature{RuleIndex: ruleIndex, Enabled: 1, PatternLen: uint8(len(pat)), CaseSensitive: 1}
-			rs.VerdictMask = legacyVerdictMask(rule.Vulnerability, sigID, pat)
 			if !*rule.Enabled {
 				rs.Enabled = 0
 			}
@@ -243,6 +287,26 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 			signatureLabels[bit] = label
 
 		}
+		if rule.CompiledExpression != nil {
+			if len(rule.CompiledExpression.Clauses) > maxExprClauses {
+				return nil, nil, nil, fmt.Errorf("%s: expression exceeds %d clauses", file, maxExprClauses)
+			}
+			rr.ClauseCount = uint8(len(rule.CompiledExpression.Clauses))
+			for ci, localMask := range rule.CompiledExpression.Clauses {
+				var globalMask uint32
+				for pi := range rule.Signatures {
+					if localMask&(uint32(1)<<uint(pi)) != 0 {
+						globalMask |= uint32(1) << (signatureBase + uint32(pi))
+					}
+				}
+				rr.ClauseMasks[ci] = globalMask
+			}
+		} else {
+			for pi := range rule.Signatures {
+				rr.ClauseMasks[pi] = uint32(1) << (signatureBase + uint32(pi))
+				rr.ClauseCount++
+			}
+		}
 		runtimeRules = append(runtimeRules, rr)
 		ruleLabels[1<<ruleIndex] = rule.ID
 		ruleSeverities[1<<ruleIndex] = rule.Severity
@@ -255,32 +319,6 @@ func asciiLower(b byte) byte {
 		return b + ('a' - 'A')
 	}
 	return b
-}
-
-func legacyVerdictMask(vulnerability, signatureID string, pattern []byte) uint32 {
-	if strings.EqualFold(vulnerability, "less_code_injection") {
-		return 1 << 7
-	}
-	if strings.EqualFold(vulnerability, "path_traversal") {
-		if bytes.Contains(pattern, []byte("&")) {
-			return 1 << 6
-		}
-		return 1 << 5
-	}
-	switch strings.ToLower(signatureID) {
-	case "text-x-php":
-		return 1 << 0
-	case "embed-tag":
-		return 1 << 1
-	case "base64-attr-double-quoted":
-		return 1 << 2
-	case "base64-attr-single-quoted":
-		return 1 << 3
-	case "file-name-tag":
-		return 1 << 4
-	default:
-		return 0
-	}
 }
 
 func isASCII(s string) bool {
@@ -321,9 +359,12 @@ func scopeIDMap(rules []RuleFile) (map[scopeKey]uint32, error) {
 	for _, r := range rules {
 		if r.Enabled != nil && *r.Enabled {
 			for _, sig := range r.Signatures {
-				if sig.Matcher != nil {
-					k := scopeKey{r.Match.Scope.Type, r.Match.Scope.Name}
-					keys[k] = true
+				scope := sig.Scope
+				if scope == nil {
+					scope = r.Match.Scope
+				}
+				if sig.Matcher != nil && scope != nil {
+					keys[scopeKey{scope.Type, scope.Name}] = true
 				}
 			}
 		}
@@ -362,7 +403,7 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 		nodes := []node{{edge: map[byte][]int{}}}
 		roots := []int{}
 		for ri, r := range rules {
-			if r.Enabled == nil || !*r.Enabled || r.Match.Scope == nil || r.Match.Scope.Type != scope.Type || r.Match.Scope.Name != scope.Name {
+			if r.Enabled == nil || !*r.Enabled {
 				continue
 			}
 			base := uint32(0)
@@ -370,58 +411,140 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 				base += uint32(len(rules[j].Signatures))
 			}
 			for si, sig := range r.Signatures {
-				if sig.Matcher == nil {
+				sigScope := sig.Scope
+				if sigScope == nil {
+					sigScope = r.Match.Scope
+				}
+				if sig.Matcher == nil || sigScope == nil || sigScope.Type != scope.Type || sigScope.Name != scope.Name {
 					continue
 				}
 				root := len(nodes)
 				roots = append(roots, root)
 				nodes = append(nodes, node{edge: map[byte][]int{}})
 				cur := root
-				for _, tok := range sig.Matcher.Tokens {
-					if tok.Literal != nil {
-						for _, b := range []byte(*tok.Literal) {
-							n := len(nodes)
+				caseSensitive := true
+				if sig.Matcher.CaseSensitive != nil {
+					caseSensitive = *sig.Matcher.CaseSensitive
+				}
+				var compileSequence func(int, []MatcherToken, int) (int, error)
+				compileSequence = func(from int, tokens []MatcherToken, depth int) (int, error) {
+					if depth > maxMatcherDepth {
+						return 0, fmt.Errorf("matcher nesting exceeds %d", maxMatcherDepth)
+					}
+					current := from
+					addEdge := func(src, dst int, b byte, fold bool) {
+						nodes[src].edge[b] = append(nodes[src].edge[b], dst)
+						if fold && b >= 'a' && b <= 'z' {
+							nodes[src].edge[b-('a'-'A')] = append(nodes[src].edge[b-('a'-'A')], dst)
+						}
+						if fold && b >= 'A' && b <= 'Z' {
+							nodes[src].edge[b+('a'-'A')] = append(nodes[src].edge[b+('a'-'A')], dst)
+						}
+					}
+					for _, tok := range tokens {
+						if tok.Literal != nil {
+							for _, b := range []byte(*tok.Literal) {
+								next := len(nodes)
+								nodes = append(nodes, node{edge: map[byte][]int{}})
+								addEdge(current, next, b, !caseSensitive)
+								current = next
+							}
+							continue
+						}
+						repeat := tok.Repeat
+						wildcard := tok.Wildcard != nil
+						if wildcard {
+							repeat = tok.Wildcard
+						}
+						if repeat != nil {
+							set := func(src, dst int) {
+								if wildcard {
+									for v := 0; v < 256; v++ {
+										nodes[src].edge[byte(v)] = append(nodes[src].edge[byte(v)], dst)
+									}
+								} else {
+									for _, ch := range repeat.Chars {
+										addEdge(src, dst, ch[0], !caseSensitive)
+									}
+								}
+							}
+							for n := 0; n < *repeat.Min; n++ {
+								next := len(nodes)
+								nodes = append(nodes, node{edge: map[byte][]int{}})
+								set(current, next)
+								current = next
+							}
+							if repeat.Max == nil {
+								loop := len(nodes)
+								nodes = append(nodes, node{edge: map[byte][]int{}})
+								nodes[current].eps = append(nodes[current].eps, loop)
+								set(current, current)
+								current = loop
+							} else {
+								for n := *repeat.Min; n < *repeat.Max; n++ {
+									next := len(nodes)
+									nodes = append(nodes, node{edge: map[byte][]int{}})
+									nodes[current].eps = append(nodes[current].eps, next)
+									set(current, next)
+									current = next
+								}
+								exit := len(nodes)
+								nodes = append(nodes, node{edge: map[byte][]int{}})
+								nodes[current].eps = append(nodes[current].eps, exit)
+								current = exit
+							}
+							continue
+						}
+						if tok.Optional != nil {
+							join := len(nodes)
 							nodes = append(nodes, node{edge: map[byte][]int{}})
-							nodes[cur].edge[b] = append(nodes[cur].edge[b], n)
-							cur = n
+							nodes[current].eps = append(nodes[current].eps, join)
+							branch, err := compileSequence(current, tok.Optional, depth+1)
+							if err != nil {
+								return 0, err
+							}
+							nodes[branch].eps = append(nodes[branch].eps, join)
+							current = join
+							continue
 						}
-						continue
-					}
-					rt := tok.Repeat
-					addSet := func(from, to int) {
-						for _, ch := range rt.Chars {
-							nodes[from].edge[ch[0]] = append(nodes[from].edge[ch[0]], to)
+						alternatives := tok.Alternation
+						if tok.AnyOf != nil {
+							alternatives = make([][]MatcherToken, 0, len(tok.AnyOf))
+							for _, alternative := range tok.AnyOf {
+								alternatives = append(alternatives, []MatcherToken{alternative})
+							}
 						}
-					}
-					for n := 0; n < *rt.Min; n++ {
-						next := len(nodes)
-						nodes = append(nodes, node{edge: map[byte][]int{}})
-						addSet(cur, next)
-						cur = next
-					}
-					if rt.Max == nil {
-						loop := len(nodes)
-						nodes = append(nodes, node{edge: map[byte][]int{}})
-						nodes[cur].eps = append(nodes[cur].eps, loop)
-						addSet(cur, cur)
-						cur = loop
-					} else {
-						for n := *rt.Min; n < *rt.Max; n++ {
-							next := len(nodes)
+						if alternatives != nil {
+							join := len(nodes)
 							nodes = append(nodes, node{edge: map[byte][]int{}})
-							nodes[cur].eps = append(nodes[cur].eps, next)
-							addSet(cur, next)
-							cur = next
+							for _, alternative := range alternatives {
+								branch := len(nodes)
+								nodes = append(nodes, node{edge: map[byte][]int{}})
+								nodes[current].eps = append(nodes[current].eps, branch)
+								finish, err := compileSequence(branch, alternative, depth+1)
+								if err != nil {
+									return 0, err
+								}
+								nodes[finish].eps = append(nodes[finish].eps, join)
+							}
+							current = join
 						}
-						exit := len(nodes)
-						nodes = append(nodes, node{edge: map[byte][]int{}})
-						nodes[cur].eps = append(nodes[cur].eps, exit)
-						cur = exit
 					}
+					return current, nil
+				}
+				finish, err := compileSequence(cur, sig.Matcher.Tokens, 1)
+				if err != nil {
+					return nil, err
+				}
+				cur = finish
+				if len(nodes) > maxScopedNFAStates {
+					return nil, fmt.Errorf("scope %s/%s matcher exceeds %d NFA nodes", scope.Type, scope.Name, maxScopedNFAStates)
 				}
 				nodes[cur].output.Matches = 1 << (base + uint32(si))
 				nodes[cur].output.Rules = 1 << uint32(ri)
-				nodes[cur].output.Flags = legacyVerdictMask(r.Vulnerability, sig.ID, nil)
+				if r.Action.Type == "block" {
+					nodes[cur].output.BlockingRules |= 1 << uint32(ri)
+				}
 			}
 		}
 		if len(roots) == 0 {
@@ -487,7 +610,7 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 					if on {
 						tr.Matches |= nodes[i].output.Matches
 						tr.Rules |= nodes[i].output.Rules
-						tr.Flags |= nodes[i].output.Flags
+						tr.BlockingRules |= nodes[i].output.BlockingRules
 					}
 				}
 				mapKey := (id*maxScopedStates+uint32(st))*256 + uint32(v)
@@ -588,7 +711,10 @@ func buildAutomatonTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTra
 					}
 					nodes[state].output.Matches |= uint32(1) << sigIndex
 					nodes[state].output.Rules |= uint32(1) << uint32(ruleIndex)
-					nodes[state].output.Flags |= legacyVerdictMask(rule.Vulnerability, signature.ID, []byte(signature.Pattern))
+					if rule.Action.Type == "block" {
+						nodes[state].output.BlockingRules |= uint32(1) << uint32(ruleIndex)
+					}
+
 				}
 				sigIndex++
 			}
@@ -615,7 +741,7 @@ func buildAutomatonTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTra
 				failOutput := nodes[nodes[child].fail].output
 				nodes[child].output.Matches |= failOutput.Matches
 				nodes[child].output.Rules |= failOutput.Rules
-				nodes[child].output.Flags |= failOutput.Flags
+				nodes[child].output.BlockingRules |= failOutput.BlockingRules
 				queue = append(queue, child)
 			}
 		}
@@ -654,4 +780,21 @@ func buildAutomatonTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTra
 		}
 	}
 	return transitions, nil
+}
+
+func matcherHasV2Tokens(tokens []MatcherToken) bool {
+	for _, token := range tokens {
+		if token.Wildcard != nil || token.Optional != nil || token.Alternation != nil || token.AnyOf != nil {
+			return true
+		}
+		if matcherHasV2Tokens(token.Optional) {
+			return true
+		}
+		for _, branch := range token.Alternation {
+			if matcherHasV2Tokens(branch) {
+				return true
+			}
+		}
+	}
+	return false
 }

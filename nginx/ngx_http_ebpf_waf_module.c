@@ -12,9 +12,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define EBPF_WAF_SIG_TRAVERSAL_RAW   (1U << 5)
-#define EBPF_WAF_SIG_TRAVERSAL_ENTITY (1U << 6)
-#define EBPF_WAF_SIG_OJS_LESS_CODE_INJECTION (1U << 7)
 
 enum {
     EBPF_WAF_OBSERVE = 0,
@@ -56,7 +53,6 @@ typedef struct {
 typedef struct {
     ngx_uint_t mode;
     ngx_uint_t fallback;
-    ngx_uint_t blocking_signatures;
 } ngx_http_ebpf_waf_loc_conf_t;
 
 typedef struct {
@@ -68,7 +64,9 @@ typedef struct {
 
 typedef struct {
     __u32 status;
-    __u32 first_signature;
+    __u32 matched_rules;
+    __u32 blocking_rules;
+    __u32 pad_abi;
     __u64 updated_ns;
     __u64 expires_ns;
     __u32 correlation_status;
@@ -76,6 +74,9 @@ typedef struct {
     __u32 tracking_status;
     __u32 flags;
 } ebpf_waf_verdict_value_t;
+_Static_assert(sizeof(ebpf_waf_verdict_value_t) == 48, "verdict ABI size mismatch");
+_Static_assert(offsetof(ebpf_waf_verdict_value_t, blocking_rules) == 8, "verdict blocking_rules offset mismatch");
+_Static_assert(offsetof(ebpf_waf_verdict_value_t, updated_ns) == 16, "verdict updated_ns offset mismatch");
 
 typedef struct {
     ebpf_waf_verdict_key_t key;
@@ -92,8 +93,6 @@ static char *ngx_http_ebpf_waf_merge_loc_conf(ngx_conf_t *cf, void *parent,
 static ngx_int_t ngx_http_ebpf_waf_init_process(ngx_cycle_t *cycle);
 static void ngx_http_ebpf_waf_exit_process(ngx_cycle_t *cycle);
 static ngx_int_t ngx_http_ebpf_waf_open_map(ngx_log_t *log);
-static char *ngx_http_ebpf_waf_set_block_signatures(ngx_conf_t *cf,
-    ngx_command_t *cmd, void *conf);
 static ngx_int_t ngx_http_ebpf_waf_handler(ngx_http_request_t *r);
 static void ngx_http_ebpf_waf_body_ready(ngx_http_request_t *r);
 
@@ -110,13 +109,6 @@ static ngx_conf_enum_t ngx_http_ebpf_waf_modes[] = {
 static ngx_conf_enum_t ngx_http_ebpf_waf_fallbacks[] = {
     { ngx_string("allow"), EBPF_WAF_FALLBACK_ALLOW },
     { ngx_string("deny"), EBPF_WAF_FALLBACK_DENY },
-    { ngx_null_string, 0 }
-};
-
-static ngx_conf_bitmask_t ngx_http_ebpf_waf_signatures[] = {
-    { ngx_string("TRAVERSAL_RAW"), EBPF_WAF_SIG_TRAVERSAL_RAW },
-    { ngx_string("TRAVERSAL_XML_ENTITY"), EBPF_WAF_SIG_TRAVERSAL_ENTITY },
-    { ngx_string("OJS_LESS_CODE_INJECTION"), EBPF_WAF_SIG_OJS_LESS_CODE_INJECTION },
     { ngx_null_string, 0 }
 };
 
@@ -140,13 +132,6 @@ static ngx_command_t ngx_http_ebpf_waf_commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_ebpf_waf_loc_conf_t, fallback),
       &ngx_http_ebpf_waf_fallbacks },
-
-    { ngx_string("ebpf_waf_block_signatures"),
-      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_1MORE,
-      ngx_http_ebpf_waf_set_block_signatures,
-      NGX_HTTP_LOC_CONF_OFFSET,
-      offsetof(ngx_http_ebpf_waf_loc_conf_t, blocking_signatures),
-      &ngx_http_ebpf_waf_signatures },
 
       ngx_null_command
 };
@@ -270,12 +255,6 @@ ngx_http_ebpf_waf_delete(const ebpf_waf_verdict_key_t *key)
 }
 
 static ngx_uint_t
-ngx_http_ebpf_waf_blocking_signature(ngx_uint_t mask, __u32 signature)
-{
-    return (signature & mask) != 0;
-}
-
-static ngx_uint_t
 ngx_http_ebpf_waf_expired(const ebpf_waf_verdict_value_t *value)
 {
     struct timespec ts;
@@ -347,15 +326,13 @@ ngx_http_ebpf_waf_decide(ngx_http_request_t *r,
         return ngx_http_ebpf_waf_unavailable(r, lcf, "verdict_incomplete_or_uncorrelated");
     }
 
-    reject = value.status == EBPF_WAF_VERDICT_MALICIOUS &&
-        ngx_http_ebpf_waf_blocking_signature(lcf->blocking_signatures,
-                                             value.first_signature);
+    reject = value.status == EBPF_WAF_VERDICT_MALICIOUS && value.blocking_rules != 0;
     (void) ngx_http_ebpf_waf_delete(&latest_key);
 
     if (lcf->mode == EBPF_WAF_OBSERVE) {
         ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
-            "ebpf_waf: mode=observe decision=allow would_reject=%ui signature=%ui pid=%P ssl=%p seq=%ui",
-            reject, (ngx_uint_t) value.first_signature, ngx_pid,
+            "ebpf_waf: mode=observe decision=allow would_block=%ui matched_rules=0x%08ux blocking_rules=0x%08ux pid=%P ssl=%p seq=%ui",
+            reject, value.matched_rules, value.blocking_rules, ngx_pid,
             (void *) (uintptr_t) ctx->key.ssl,
             (ngx_uint_t) ctx->key.request_sequence);
         return NGX_DECLINED;
@@ -363,18 +340,18 @@ ngx_http_ebpf_waf_decide(ngx_http_request_t *r,
 
     if (reject) {
         ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
-            "ebpf_waf: mode=reject decision=reject status=403 signature=%ui pid=%P ssl=%p seq=%ui",
-            (ngx_uint_t) value.first_signature, ngx_pid,
+            "ebpf_waf: mode=reject decision=reject status=403 matched_rules=0x%08ux blocking_rules=0x%08ux pid=%P ssl=%p seq=%ui",
+            value.matched_rules, value.blocking_rules, ngx_pid,
             (void *) (uintptr_t) ctx->key.ssl,
             (ngx_uint_t) ctx->key.request_sequence);
         return NGX_HTTP_FORBIDDEN;
     }
 
     reason = value.status == EBPF_WAF_VERDICT_MALICIOUS
-        ? "signature_not_in_block_policy" : "clean_verdict";
+        ? "matched_rule_detect_only" : "clean_verdict";
     ngx_log_error(NGX_LOG_NOTICE, r->connection->log, 0,
-        "ebpf_waf: mode=reject decision=allow reason=%s signature=%ui pid=%P ssl=%p seq=%ui",
-        reason, (ngx_uint_t) value.first_signature, ngx_pid,
+        "ebpf_waf: mode=reject decision=allow reason=%s matched_rules=0x%08ux blocking_rules=0x%08ux pid=%P ssl=%p seq=%ui",
+        reason, value.matched_rules, value.blocking_rules, ngx_pid,
         (void *) (uintptr_t) ctx->key.ssl,
         (ngx_uint_t) ctx->key.request_sequence);
     return NGX_DECLINED;
@@ -484,7 +461,6 @@ ngx_http_ebpf_waf_create_loc_conf(ngx_conf_t *cf)
     }
     conf->mode = NGX_CONF_UNSET_UINT;
     conf->fallback = NGX_CONF_UNSET_UINT;
-    conf->blocking_signatures = NGX_CONF_UNSET_UINT;
     return conf;
 }
 
@@ -495,10 +471,6 @@ ngx_http_ebpf_waf_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_ebpf_waf_loc_conf_t *conf = child;
     ngx_conf_merge_uint_value(conf->mode, prev->mode, EBPF_WAF_OBSERVE);
     ngx_conf_merge_uint_value(conf->fallback, prev->fallback, EBPF_WAF_FALLBACK_ALLOW);
-    ngx_conf_merge_bitmask_value(conf->blocking_signatures,
-        prev->blocking_signatures,
-        EBPF_WAF_SIG_TRAVERSAL_RAW | EBPF_WAF_SIG_TRAVERSAL_ENTITY |
-        EBPF_WAF_SIG_OJS_LESS_CODE_INJECTION);
     return NGX_CONF_OK;
 }
 
@@ -514,17 +486,6 @@ ngx_http_ebpf_waf_init(ngx_conf_t *cf)
     }
     *h = ngx_http_ebpf_waf_handler;
     return NGX_OK;
-}
-
-static char *
-ngx_http_ebpf_waf_set_block_signatures(ngx_conf_t *cf, ngx_command_t *cmd,
-    void *conf)
-{
-    ngx_http_ebpf_waf_loc_conf_t *lcf = conf;
-    if (lcf->blocking_signatures == NGX_CONF_UNSET_UINT) {
-        lcf->blocking_signatures = 0;
-    }
-    return ngx_conf_set_bitmask_slot(cf, cmd, conf);
 }
 
 static ngx_int_t

@@ -20,12 +20,15 @@ func TestRuleFilesCompileToRuntimeMaps(t *testing.T) {
 	if len(rules) != 4 || len(sigs) != 17 || len(configs) != 4 {
 		t.Fatalf("unexpected compiled config: rules=%d signatures=%d", len(rules), len(sigs))
 	}
+	if configs[0].Action != 1 || configs[1].Action != 1 || configs[2].Action != 0 || configs[3].Action != 1 {
+		t.Fatalf("YAML actions not compiled generically: %+v", configs)
+	}
 	for i, sig := range sigs {
 		if sig.PatternLen > maxPatternBytes {
 			t.Fatalf("signature %d has invalid pattern length %d", i, sig.PatternLen)
 		}
-		if sig.PatternLen != 0 && sig.VerdictMask == 0 {
-			t.Fatalf("configured literal signature %d has no verdict category", i)
+		if sig.PatternLen != 0 && sig.RuleIndex >= uint32(len(configs)) {
+			t.Fatalf("signature %d has invalid owning rule", i)
 		}
 	}
 }
@@ -42,7 +45,7 @@ func TestCompiledAutomatonMatchesExactAndFoldedPatterns(t *testing.T) {
 			foldedState = folded.NextState
 			signatures |= exact.Matches | folded.Matches
 			rules |= exact.Rules | folded.Rules
-			flags |= exact.Flags | folded.Flags
+			flags |= exact.BlockingRules | folded.BlockingRules
 		}
 		return signatures, rules, flags
 	}
@@ -56,7 +59,7 @@ func TestCompiledAutomatonMatchesExactAndFoldedPatterns(t *testing.T) {
 		t.Fatal(err)
 	}
 	signatures, matchedRules, flags := match(transitions, []byte("POST /upload text/x-php"))
-	if signatures&(1<<3) == 0 || matchedRules&(1<<2) == 0 || flags&1 == 0 {
+	if signatures&(1<<3) == 0 || matchedRules&(1<<2) == 0 || flags != 0 {
 		t.Fatalf("exact signature output missing: signatures=%032b rules=%032b flags=%032b", signatures, matchedRules, flags)
 	}
 
@@ -155,14 +158,17 @@ func TestEventAndMapABI(t *testing.T) {
 	if got := binary.Size(RawChunkEvent{}); got != 4160 {
 		t.Fatalf("raw event ABI size=%d, want 4160", got)
 	}
-	if got := binary.Size(runtimeSignature{}); got != 36 {
-		t.Fatalf("signature map value size=%d, want 36", got)
+	if got := binary.Size(RequestVerdictValue{}); got != 48 {
+		t.Fatalf("verdict ABI size=%d, want 48", got)
+	}
+	if got := binary.Size(runtimeSignature{}); got != 32 {
+		t.Fatalf("signature map value size=%d, want 32", got)
 	}
 	if got := binary.Size(runtimeAutomatonTransition{}); got != 16 {
 		t.Fatalf("automaton transition value size=%d, want 16", got)
 	}
-	if got := binary.Size(runtimeRule{}); got != 8 {
-		t.Fatalf("rule map value size=%d, want 8", got)
+	if got := binary.Size(runtimeRule{}); got != 72 {
+		t.Fatalf("rule map value size=%d, want 72", got)
 	}
 	if got := binary.Size(RequestCounters{}); got != 120 {
 		t.Fatalf("request counter map value size=%d, want 120", got)
@@ -212,10 +218,28 @@ func TestScopedMatcherRepeatAndHeaderScope(t *testing.T) {
 			t.Errorf("unexpected match: %q %x/%x", v, s, r)
 		}
 	}
-	body := []byte("1;++++++@import+++++++++(inline)+++'")
-	bs, br := run(scopeKey{"http_body_parameter", "baseColour"}, body)
-	if bs&(1<<2) == 0 || br&(1<<1) == 0 {
-		t.Fatalf("raw baseColour token sequence missed: %x/%x", bs, br)
+	bodyValues := []string{
+		"1;+@import(inline)+'",
+		"1;+@import+(inline)+'",
+		"1;++++++@import+++++++++(inline)+++'",
+		"1;      @import      (inline)   '",
+		"1;+ +++@import++ ++(  inline  )+++'",
+	}
+	for _, body := range bodyValues {
+		bs, br := run(scopeKey{"http_body_parameter", "baseColour"}, []byte(body))
+		if bs&(1<<2) == 0 || br&(1<<1) == 0 {
+			t.Errorf("raw baseColour token sequence missed: %q %x/%x", body, bs, br)
+		}
+		var state, blocking uint32
+		bodyScope := scopeIDs[scopeKey{"http_body_parameter", "baseColour"}]
+		for _, b := range []byte(body) {
+			tr := trans[(bodyScope*maxScopedStates+state)*256+uint32(b)]
+			state = tr.NextState
+			blocking |= tr.BlockingRules
+		}
+		if blocking&(1<<1) == 0 {
+			t.Errorf("baseColour block action bit missing for %q: %x", body, blocking)
+		}
 	}
 	for _, bad := range [][]byte{[]byte("1;@import+++(inline)+++'"), []byte("1;++++++@import+++++++++(inline)++%2B+'"), []byte("1;++++++@import+++++++++(inline)++%2B+'")} {
 		s, r := run(scopeKey{"http_body_parameter", "baseColour"}, bad)

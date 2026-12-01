@@ -7,50 +7,21 @@ available plaintext chunk to Go for request logging and log correlation.
 
 ## Rules
 
-Put one YAML file per rule in rules/. The loader validates all files in sorted
-filename order before populating the BPF maps. Patterns are ASCII literals,
-limited to 24 bytes. Each rule may contain up to 32 signatures, with at most
-32 rules and 32 total runtime signatures. The loader compiles enabled literal
-signatures into separate case-sensitive and ASCII-folded Aho-Corasick
-transition tables. Each automaton is limited to 512 states.
+Put one YAML file per rule in rules/. Files are strictly validated as a whole before maps are populated. Schema v2 separates metadata, match, and action.type (detect or block). Schema v0/v1 remain supported through a compatibility adapter: their signatures keep implicit OR semantics, and missing legacy action defaults to detect. New boolean and matcher features require schema v2. Rule IDs and signature IDs are labels only; vulnerability and severity are metadata and do not affect matching or enforcement.
 
-Structured rules select a parser scope with `match.scope.type` and
-`match.scope.name`. Supported scopes are `http_header_value` and
-`http_body_parameter`; scope names are loaded dynamically from YAML. Header
-names are matched case-insensitively. Form parameter names are exact and
-case-sensitive. Signatures in a rule have implicit OR semantics.
+A v2 match expression is one predicate or a nested all/any group. Limits are depth 4, 64 AST nodes, 32 predicates, and 16 compiled DNF clauses. Predicates use field and matcher. Supported fields remain http_header_value and http_body_parameter; header names are normalized to lowercase, while form parameter names are exact and case-sensitive.
 
-Structured `matcher.tokens` accept `literal` and `repeat`. A repeat token lists
-its allowed ASCII bytes in `chars`, requires a non-negative `min`, and may set
-an inclusive `max` up to 64. Omitting `max` means unbounded repetition. For
-example, zero-or-more horizontal whitespace is `repeat` with
-`chars: [" ", "\t"]` and `min: 0`.
+Structured matcher sequences support literal, repeat, bounded wildcard, optional, any_of, and alternation. Structured matching is case-sensitive by default; set matcher.case_sensitive: false for ASCII case-insensitive matching. Repeats allow min >= 0, optional max <= 64 (omitted means unbounded); wildcard requires a finite maximum. Optional and alternation nesting is limited to depth 4, token nodes to 64, any_of/alternation to 2..8 branches, NFA construction to 2048 nodes, and each scoped DFA to 512 states. Rules exceeding a limit fail loading with an error.
 
-Body parameter scopes inspect raw `application/x-www-form-urlencoded` values
-framed by `&` and the first `=`. The matcher does not URL-decode `+` or `%HH`;
-`+` is only matched when a rule explicitly lists it. The eBPF parser supports
-HTTP/1.1 and `Content-Length`; chunked transfer encoding and HTTP/2 remain
-unsupported.
+Body parameter scopes inspect raw application/x-www-form-urlencoded values framed by & and the first =. The matcher does not URL-decode + or %HH; + only matches when a rule explicitly lists it. The eBPF parser supports HTTP/1.1 and Content-Length; chunked transfer encoding and HTTP/2 remain unsupported. Literal patterns remain ASCII and are limited to 24 bytes.
 
-The bundled OJS-FILE-001.yaml and OJS-TRAVERSAL-001.yaml contain the existing
-PHP/upload and path-traversal literals. Disabled rules are validated but are
-not evaluated. For case-insensitive literal patterns, matching uses ASCII
-lowercasing only.
+The current runtime supports at most 32 rules, 32 total signatures, and 16 structured scopes. Disabled rules are validated but not evaluated.
+
 ## Detection and request identity
 
-The eBPF scanner advances two automaton states per byte using precompiled map
-transitions, one for exact patterns and one for ASCII case-insensitive patterns.
-Each transition carries the matching signature bits, rule bits, and legacy
-verdict category bits, so the kernel callback does not scan a rule list or
-compare each pattern byte. Matcher state is cleared at each request boundary.
-A matching enabled rule immediately writes a malicious verdict; scanning
-continues to the HTTP boundary to collect further matches.
+The eBPF scanner reports predicate bits to a bounded generic rule evaluator. The evaluator accumulates predicate matches within the current request, evaluates compiled boolean clauses, and derives matched_rules and blocking_rules from each matched rule's YAML action. Predicate state resets at every request boundary. Unparsed or unattributed signature telemetry does not claim a rule match.
 
-The Nginx verdict map key/value layout is unchanged. The first_signature
-field retains the existing category bits used by the Nginx policy; detailed
-runtime signature and rule bitsets are carried in request events and translated
-back to YAML IDs by Go. Adding a new rule does not automatically add its
-signature category to the Nginx rejection policy.
+The versioned request_verdicts_v2 map carries matched-rule and blocking-rule bitsets. Nginx rejects only when blocking_rules is nonzero and verdict correlation, inspection, and tracking are reliable. In observe mode it logs would-block decisions while allowing the request.
 
 ## HTTP logging
 
@@ -98,9 +69,7 @@ different rule directory.
 
 The standalone module in nginx/ reads verdicts from the pinned map and can
 apply HTTP-level rejection after the request body has been buffered. observe
-is the default; reject returns HTTP 403 only for reliable, complete
-TRAVERSAL_RAW or TRAVERSAL_XML_ENTITY verdicts selected by policy.
-FILE_NAME_TAG is not a blocking signature.
+is the default; reject returns HTTP 403 only for a reliable, complete verdict with at least one matched rule whose YAML action is `block`. Rules with `action.type: detect` are logged and never trigger rejection.
 
 This prototype correlates TLS HTTP/1.1 requests using Nginx's per-connection
 request count and the same SSL* exposed by its public headers. Chunked

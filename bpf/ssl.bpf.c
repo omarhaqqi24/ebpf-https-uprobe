@@ -62,7 +62,6 @@ enum verdict_status {
 
 struct signature_pattern {
     __u32 rule_index;
-    __u32 verdict_mask;
     __u8 enabled;
     __u8 case_sensitive;
     __u8 pattern_len;
@@ -73,12 +72,16 @@ struct automaton_transition {
     __u32 next_state;
     __u32 matched_signatures;
     __u32 matched_rules;
-    __u32 verdict_flags;
+    __u32 blocking_rules;
 };
+#define MAX_RULE_CLAUSES 16
 struct rule_config {
     __u32 signature_mask;
     __u8 enabled;
-    __u8 pad[3];
+    __u8 action;
+    __u8 clause_count;
+    __u8 pad;
+    __u32 clause_masks[MAX_RULE_CLAUSES];
 };
 
 struct ssl_args {
@@ -182,7 +185,9 @@ struct verdict_key {
 
 struct verdict_value {
     __u32 status;
-    __u32 first_signature;
+    __u32 matched_rules;
+    __u32 blocking_rules;
+    __u32 pad_abi;
     __u64 updated_ns;
     __u64 expires_ns;
     __u32 correlation_status;
@@ -190,6 +195,9 @@ struct verdict_value {
     __u32 tracking_status;
     __u32 flags;
 };
+_Static_assert(sizeof(struct verdict_value) == 48, "verdict ABI size");
+_Static_assert(__builtin_offsetof(struct verdict_value, blocking_rules) == 8, "verdict blocking_rules offset");
+_Static_assert(__builtin_offsetof(struct verdict_value, updated_ns) == 16, "verdict updated_ns offset");
 
 /* Per-CPU scratch space for inspecting plaintext without shipping it to user space. */
 struct scan_buffer {
@@ -242,7 +250,8 @@ struct conn_state {
     __u32 first_signature;
     __u32 matched_signatures;
     __u32 matched_rules;
-    __u32 rule_seen[MAX_RULES];
+    __u32 blocking_rules;
+    __u32 rule_seen;
     __u32 scoped_matcher_state;
     __u32 active_scope_id;
     __u32 exact_matcher_state;
@@ -347,6 +356,7 @@ struct {
     __type(value, struct rule_config);
 } rule_configs SEC(".maps");
 
+
 /* Shared with the Nginx module; values contain verdict metadata only. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -354,6 +364,14 @@ struct {
     __type(key, struct verdict_key);
     __type(value, struct verdict_value);
 } request_verdicts SEC(".maps");
+
+struct verdict_scratch { struct verdict_key key; struct verdict_value value; };
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct verdict_scratch);
+} verdict_scratch_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -384,6 +402,47 @@ struct {
     __type(key, __u32);
     __type(value, struct conn_state);
 } conn_state_template SEC(".maps");
+
+struct predicate_eval_ctx {
+    struct conn_state *state;
+    __u32 predicates;
+    __u32 matched_rules;
+    __u32 blocked_rules;
+};
+static long record_predicate_cb(__u32 index, void *opaque)
+{
+    struct predicate_eval_ctx *ctx = opaque;
+    if (index >= MAX_SIGNATURES) return 1;
+    __u32 bit = 1U << index;
+    if (!(ctx->predicates & bit)) return 0;
+    struct signature_pattern *sig = bpf_map_lookup_elem(&signature_patterns, &index);
+    if (!sig || !sig->enabled || sig->rule_index >= MAX_RULES) return 0;
+    __u32 rule_index = sig->rule_index;
+    struct rule_config *cfg = bpf_map_lookup_elem(&rule_configs, &rule_index);
+    if (!cfg || !cfg->enabled) return 0;
+    ctx->state->rule_seen |= bit;
+#pragma unroll
+    for (__u32 clause_index = 0; clause_index < MAX_RULE_CLAUSES; clause_index++) {
+        if (clause_index >= MAX_RULE_CLAUSES) break;
+        if (clause_index >= cfg->clause_count) continue;
+        __u32 clause = cfg->clause_masks[clause_index];
+        if (clause && (ctx->state->rule_seen & clause) == clause) {
+            __u32 rule_bit = 1U << rule_index;
+            ctx->matched_rules |= rule_bit;
+            if (cfg->action == 1) ctx->blocked_rules |= rule_bit;
+            break;
+        }
+    }
+    return 0;
+}
+static __always_inline __u32 record_predicate_matches(struct conn_state *state, __u32 predicates)
+{
+    struct predicate_eval_ctx ctx = { .state = state, .predicates = predicates };
+    bpf_loop(MAX_SIGNATURES, record_predicate_cb, &ctx, 0);
+    state->matched_rules |= ctx.matched_rules;
+    state->blocking_rules |= ctx.blocked_rules;
+    return ctx.matched_rules;
+}
 
 static __always_inline char lower_ascii(char c)
 {
@@ -421,14 +480,14 @@ static __noinline void inspect_scoped_byte(struct parser_ctx *ctx, __u32 scope_i
     struct conn_state *state=ctx->state;
     __u32 key=(scope_id*MAX_AUTOMATON_STATES+state->scoped_matcher_state)*256+(__u8)c;
     struct automaton_transition *tr=bpf_map_lookup_elem(&scoped_transitions,&key);
-    __u32 next=0,matches=0,rules=0,flags=0;
-    if(tr){next=tr->next_state;matches=tr->matched_signatures;rules=tr->matched_rules;flags=tr->verdict_flags;}
+    __u32 next=0,matches=0;
+    if(tr){next=tr->next_state;matches=tr->matched_signatures;}
     state->scoped_matcher_state=next;
     if(!matches)return;
-    state->matched_signatures|=matches;
-    state->matched_rules|=rules;
-    if(!state->first_signature) state->first_signature=flags;
-    state->is_malicious=state->matched_rules!=0;
+    state->matched_signatures |= matches;
+    record_predicate_matches(state, matches);
+    if (!state->first_signature) state->first_signature = matches;
+    state->is_malicious = state->matched_rules != 0;
     update_request_verdict(ctx, VERDICT_MALICIOUS,
         state->correlation_known ? CORRELATION_RELIABLE : CORRELATION_UNKNOWN,
         INSPECTION_INCOMPLETE, TRACKING_INCOMPLETE);
@@ -500,37 +559,32 @@ static __always_inline void inspect_request_byte(struct parser_ctx *ctx, char c)
     struct conn_state *state = ctx->state;
     __u32 key = state->exact_matcher_state * 256 + (__u8)c;
     struct automaton_transition *exact = bpf_map_lookup_elem(&automaton_transitions, &key);
-    __u32 exact_next = 0, exact_sigs = 0, exact_rules = 0, exact_flags = 0;
+    __u32 exact_next = 0, exact_sigs = 0;
     if (exact) {
         exact_next = exact->next_state;
         exact_sigs = exact->matched_signatures;
-        exact_rules = exact->matched_rules;
-        exact_flags = exact->verdict_flags;
+
     }
     state->exact_matcher_state = exact_next;
 
     __u32 folded_key = (MAX_AUTOMATON_STATES + state->folded_matcher_state) * 256 +
                        (__u8)lower_ascii(c);
     struct automaton_transition *folded = bpf_map_lookup_elem(&automaton_transitions, &folded_key);
-    __u32 folded_next = 0, folded_sigs = 0, folded_rules = 0, folded_flags = 0;
+    __u32 folded_next = 0, folded_sigs = 0;
     if (folded) {
         folded_next = folded->next_state;
         folded_sigs = folded->matched_signatures;
-        folded_rules = folded->matched_rules;
-        folded_flags = folded->verdict_flags;
+
     }
     state->folded_matcher_state = folded_next;
 
     __u32 matches = exact_sigs | folded_sigs;
     if (!matches)
         return;
-    __u32 triggered_rules = exact_rules | folded_rules;
-    __u32 verdict_flags = exact_flags | folded_flags;
     if (state->parser_mode != PARSER_DISABLED && state->request_started) {
         state->matched_signatures |= matches;
-        if (!state->first_signature)
-            state->first_signature = verdict_flags;
-        state->matched_rules |= triggered_rules;
+        if (!state->first_signature) state->first_signature = matches;
+        record_predicate_matches(state, matches);
         state->is_malicious = state->matched_rules != 0;
         update_request_verdict(ctx, state->is_malicious ? VERDICT_MALICIOUS : VERDICT_PENDING,
             state->correlation_known ? CORRELATION_RELIABLE : CORRELATION_UNKNOWN,
@@ -538,7 +592,7 @@ static __always_inline void inspect_request_byte(struct parser_ctx *ctx, char c)
         emit_detection(ctx, matches, state->matched_rules, state->is_malicious,
                        state->correlation_known);
     } else {
-        emit_detection(ctx, matches, triggered_rules, triggered_rules != 0, 0);
+        emit_detection(ctx, matches, 0, 0, 0);
     }
 }
 
@@ -560,35 +614,29 @@ static __always_inline int update_request_verdict(struct parser_ctx *ctx,
 
     struct ssl_read_context *read_ctx=get_ssl_read_context();
     if(!read_ctx)return -1;
-    struct verdict_key key = {
-        .tgid = read_ctx->tgid,
-        .pad = 0,
-        .ssl = read_ctx->ssl,
-        .request_sequence = ctx->state->active_request_sequence,
-    };
+    __u32 zero = 0;
+    struct verdict_scratch *scratch = bpf_map_lookup_elem(&verdict_scratch_map, &zero);
+    if (!scratch) return -1;
+    scratch->key.tgid = read_ctx->tgid;
+    scratch->key.pad = 0;
+    scratch->key.ssl = read_ctx->ssl;
+    scratch->key.request_sequence = ctx->state->active_request_sequence;
     __u64 now = bpf_ktime_get_ns();
-    struct verdict_value value = {
-        .status = status,
-        .first_signature = ctx->state->first_signature,
-        .updated_ns = now,
-        .expires_ns = now + VERDICT_TTL_NS,
-        .correlation_status = correlation,
-        .inspection_status = inspection,
-        .tracking_status = tracking,
-        .flags = ctx->state->request_flags,
-    };
-    /*
-     * Keep the exact sequence entry for diagnostics, plus a per-connection
-     * latest slot for Nginx enforcement. Nginx and this parser have separate
-     * counters; the parser counter restarts when the detector restarts, while
-     * Nginx's keep-alive counter does not. Sequence zero is reserved for the
-     * latest slot and is never assigned to a real HTTP request.
-     */
-    int rc = bpf_map_update_elem(&request_verdicts, &key, &value, BPF_ANY);
-    struct verdict_key latest_key = key;
-    latest_key.request_sequence = 0;
-    int latest_rc = bpf_map_update_elem(&request_verdicts, &latest_key,
-                                        &value, BPF_ANY);
+    scratch->value.status = status;
+    scratch->value.matched_rules = ctx->state->matched_rules;
+    scratch->value.blocking_rules = ctx->state->blocking_rules;
+    scratch->value.pad_abi = 0;
+    scratch->value.updated_ns = now;
+    scratch->value.expires_ns = now + VERDICT_TTL_NS;
+    scratch->value.correlation_status = correlation;
+    scratch->value.inspection_status = inspection;
+    scratch->value.tracking_status = tracking;
+    scratch->value.flags = ctx->state->request_flags;
+    int rc = bpf_map_update_elem(&request_verdicts, &scratch->key, &scratch->value, BPF_ANY);
+    /* Sequence zero is the latest slot consumed by Nginx. */
+    scratch->key.request_sequence = 0;
+    int latest_rc = bpf_map_update_elem(&request_verdicts, &scratch->key,
+                                        &scratch->value, BPF_ANY);
     struct request_counters *counters = get_request_counters();
     if (counters) {
         if (rc == 0 && latest_rc == 0)
@@ -639,7 +687,8 @@ static __always_inline void reset_request(struct conn_state *state)
     state->first_signature = 0;
     state->matched_signatures = 0;
     state->matched_rules = 0;
-    __builtin_memset(state->rule_seen, 0, sizeof(state->rule_seen));
+    state->blocking_rules = 0;
+    state->rule_seen = 0;
     state->scoped_matcher_state = 0;
     __builtin_memset(state->request_scan_window, 0, sizeof(state->request_scan_window));
 }
@@ -920,7 +969,7 @@ SEC("uretprobe/SSL_read")
 int ssl_read_return(struct pt_regs *ctx)
 {
     __u64 pid_tgid=bpf_get_current_pid_tgid();
-    __u32 pid=pid_tgid>>32;
+    __u32 pid = pid_tgid >> 32;
     struct ssl_args *args=bpf_map_lookup_elem(&active_args,&pid_tgid);
     if(!args) return 0;
     __s32 ret=(__s32)PT_REGS_RC(ctx);
@@ -954,7 +1003,6 @@ SEC("uprobe/ssl_parse_step")
 int ssl_parse_step(struct pt_regs *ctx)
 {
     __u64 pid_tgid=bpf_get_current_pid_tgid();
-    __u32 pid=pid_tgid>>32;
     __u32 zero=0;
     struct ssl_args *args=bpf_map_lookup_elem(&active_args,&pid_tgid);
     struct ssl_read_context *read_ctx=bpf_map_lookup_elem(&ssl_read_contexts,&zero);
