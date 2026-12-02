@@ -216,3 +216,55 @@ func TestScopedMatcherNFAComplexityLimit(t *testing.T) {
 		t.Fatal("over-budget NFA accepted")
 	}
 }
+
+func TestFormDecoderEncodedNameValueAndStreaming(t *testing.T) {
+	raw := []byte("csrf=x&title%5Ben_US%5D=%3Cscript%3Ealert(%22halo+lee%22)%3C%2Fscript%3E")
+	var d formDecoder
+	for i := 0; i < len(raw); i += 3 {
+		end := i + 3
+		if end > len(raw) {
+			end = len(raw)
+		}
+		if err := d.Feed(raw[i:end]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fields, err := d.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 2 || string(fields[1].Name) != "title[en_US]" || string(fields[1].Value) != "<script>alert(\"halo lee\")</script>" {
+		t.Fatalf("decoded fields=%+v", fields)
+	}
+}
+func TestFormDecoderRawDelimitersOnePassAndHexCase(t *testing.T) {
+	var d formDecoder
+	if err := d.Feed([]byte("a%26b=x%26y%3Dz%2526q&c=%2b+%3d")); err != nil {
+		t.Fatal(err)
+	}
+	fields, err := d.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 2 || string(fields[0].Name) != "a&b" || string(fields[0].Value) != "x&y=z%26q" || string(fields[1].Value) != "+ =" {
+		t.Fatalf("raw boundaries/double decode incorrect: %+v", fields)
+	}
+	var upper formDecoder
+	if err := upper.Feed([]byte("%5B%2f%41")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := upper.Finish()
+	if err != nil || len(got) != 1 || string(got[0].Name) != "[/A" {
+		t.Fatalf("uppercase hex failed: %+v %v", got, err)
+	}
+}
+func TestFormDecoderRejectsMalformedAndTruncatedEscapes(t *testing.T) {
+	for _, raw := range []string{"x=%", "x=%G0", "x=%0G"} {
+		var d formDecoder
+		if err := d.Feed([]byte(raw)); err == nil {
+			if _, err = d.Finish(); err == nil {
+				t.Errorf("accepted malformed form %q", raw)
+			}
+		}
+	}
+}

@@ -17,10 +17,11 @@ func TestRuleFilesCompileToRuntimeMaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rules) != 4 || len(sigs) != 17 || len(configs) != 4 {
+	if len(rules) != 10 || len(sigs) != 31 || len(configs) != 10 {
 		t.Fatalf("unexpected compiled config: rules=%d signatures=%d", len(rules), len(sigs))
 	}
-	if configs[0].Action != 1 || configs[1].Action != 1 || configs[2].Action != 0 || configs[3].Action != 1 {
+	if configs[0].Action != 1 || configs[1].Action != 1 || configs[2].Action != 0 || configs[3].Action != 1 ||
+		configs[4].Action != 1 || configs[5].Action != 1 || configs[6].Action != 1 || configs[7].Action != 1 || configs[8].Action != 1 || configs[9].Action != 1 {
 		t.Fatalf("YAML actions not compiled generically: %+v", configs)
 	}
 	for i, sig := range sigs {
@@ -438,12 +439,139 @@ func TestKernelBPFStartupMaps(t *testing.T) {
 	if objs.ScopeRegistry.KeySize() != uint32(binary.Size(runtimeScopeKey{})) || objs.ScopeRegistry.ValueSize() != 4 {
 		t.Fatalf("scope registry ABI mismatch: %d/%d", objs.ScopeRegistry.KeySize(), objs.ScopeRegistry.ValueSize())
 	}
-	if err := applyRules("rules", objs.SignaturePatterns, objs.RuleConfigs, objs.AutomatonTransitions, objs.ScopedTransitions, objs.ScopeRegistry); err != nil {
+	if err := applyRules("rules", objs.SignaturePatterns, objs.RuleConfigs, objs.AutomatonTransitions, objs.ScopedTransitions, objs.ScopeRegistry, objs.FormValueScopeIds); err != nil {
 		t.Fatalf("load rule and scope maps: %v", err)
 	}
 	key := uint32(0)
 	fd := uint32(objs.SslParseStep.FD())
 	if err := objs.ParserPrograms.Update(&key, fd, ebpf.UpdateAny); err != nil {
 		t.Fatalf("install parser tail-call program: %v", err)
+	}
+}
+
+func TestXSSFormValueRulesRegression(t *testing.T) {
+	rules, sigs, _, err := loadRules("rules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transitions, err := buildScopedTransitions(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := scopeIDMap(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := make([]uint32, len(rules))
+	var n uint32
+	for i := range rules {
+		base[i] = n
+		n += uint32(len(rules[i].Signatures))
+	}
+	if int(n) != len(sigs) {
+		t.Fatalf("signature indexing mismatch: %d vs %d", n, len(sigs))
+	}
+	matchedRules := func(body string) []string {
+		var decoder formDecoder
+		b := []byte(body)
+		for i := 0; i < len(b); i += 5 {
+			end := i + 5
+			if end > len(b) {
+				end = len(b)
+			}
+			if decoder.Feed(b[i:end]) != nil {
+				return nil
+			}
+		}
+		fields, e := decoder.Finish()
+		if e != nil {
+			return nil
+		}
+		var matched uint32
+		for _, field := range fields {
+			for k, id := range ids {
+				if k.Type != "http_body_form_value" {
+					continue
+				}
+				var state uint32
+				for _, ch := range field.Value {
+					tr := transitions[(id*maxScopedStates+state)*256+uint32(ch)]
+					state = tr.NextState
+					matched |= tr.Matches
+				}
+			}
+		}
+		var got []string
+		for i, rule := range rules {
+			if !strings.HasPrefix(rule.ID, "OJS-XSS-") {
+				continue
+			}
+			local := (matched >> base[i]) & ((uint32(1) << len(rule.Signatures)) - 1)
+			if rule.CompiledExpression != nil && EvaluateCompiledExpression(rule.CompiledExpression, local) {
+				got = append(got, rule.ID)
+			}
+		}
+		return got
+	}
+	positives := []struct{ family, body string }{
+		{"OJS-XSS-001", "title=%3Cscript%3Ealert%28%22hi%22%29%3C%2Fscript%3E"}, {"OJS-XSS-001", "x=%3CSCRIPT%3Ealert%281%29%3C%2FSCRIPT%3E"},
+		{"OJS-XSS-002", "x=%3Cimg+src%3Dx+onerror%3Deval%28x%29%3E"}, {"OJS-XSS-002", "x=%3Cimg+id%3Da+onerror+%3D+eval%28x%29%3E"}, {"OJS-XSS-002", "x=%3Cvideo+onerror%3D%22fetch%28x%29%22%3E"}, {"OJS-XSS-002", "x=%3Csvg+onload%3Dalert%281%29%3E"},
+		{"OJS-XSS-003", "x=%3Cscript+src%3D%27https%3A%2F%2Fa.test%2Fx.js%27%3E"}, {"OJS-XSS-003", "x=%3Cscript+src%3D%2F%2Fa.test%2Fx.js%3E"},
+		{"OJS-XSS-004", "x=%3Ciframe+srcdoc%3D%27%26lt%3Bscript%26gt%3B%27%3E"}, {"OJS-XSS-004", "x=%3Ciframe+srcdoc%3D%22%3Cscript%3E"},
+		{"OJS-XSS-005", "x=%3Cbase+href%3D%2F%2Fa.test%2F%3E"}, {"OJS-XSS-005", "x=%3Cbase+href%3D%27https%3A%2F%2Fa.test%2F%27%3E"},
+	}
+	for i, tc := range positives {
+		t.Run(fmt.Sprintf("positive_%02d_%s", i, tc.family), func(t *testing.T) {
+			got := matchedRules(tc.body)
+			for _, id := range got {
+				if id == tc.family {
+					return
+				}
+			}
+			t.Fatalf("expected %s match, got %v", tc.family, got)
+		})
+	}
+	negatives := []string{"x=ordinary+text+and+%3Cp%3Ebenign%3C%2Fp%3E", "x=%3Cscript%3Econst+a+%3D+1%3B%3C%2Fscript%3E", "x=%3Cimg+src%3Dx%3E", "x=fetch%28%27%2Fapi%27%29", "x=%3Ciframe+srcdoc%3D%27hello%27%3E", "x=%3Cbase+href%3D%27relative%2F%27%3E", "x=onerror%3Deval%28x%29"}
+	for _, tc := range []struct{ body, expected string }{
+		{"x=%26%2335%3B", "&#35;"},
+		{"x=%26%2338%3B", "&#38;"},
+		{"x=%26%2347%3B", "&#47;"},
+		{"x=%26%2358%3B", "&#58;"},
+		{"x=%26%2359%3B", "&#59;"},
+		{"x=%26%2360%3B", "&#60;"},
+		{"x=%26%2362%3B", "&#62;"},
+		{"x=%26%2363%3B", "&#63;"},
+		{"x=%26%23x23%3B", "&#x23;"},
+		{"x=%26%23x26%3B", "&#x26;"},
+		{"x=%26%23x2f%3B", "&#x2f;"},
+		{"x=%26%23x3a%3B", "&#x3a;"},
+		{"x=%26%23x3b%3B", "&#x3b;"},
+		{"x=%26%23x3c%3B", "&#x3c;"},
+		{"x=%26%23x3e%3B", "&#x3e;"},
+		{"x=%26%23x3f%3B", "&#x3f;"},
+		{"x=%26%23X3F", "&#X3F"},
+	} {
+		got := matchedRules(tc.body)
+		found := false
+		for _, id := range got {
+			if id == "OJS-XSS-006-numeric-character-reference" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("numeric reference %s did not trigger blocker: %v", tc.expected, got)
+		}
+	}
+	for _, body := range []string{"x=%26%2364%3B", "x=%26%23x40%3B"} {
+		for _, id := range matchedRules(body) {
+			if id == "OJS-XSS-006-numeric-character-reference" {
+				t.Errorf("unlisted reference unexpectedly matched: %q", body)
+			}
+		}
+	}
+	for _, body := range negatives {
+		if got := matchedRules(body); len(got) != 0 {
+			t.Errorf("benign body matched %v: %q", got, body)
+		}
 	}
 }

@@ -15,6 +15,7 @@
 #define MAX_HEADER_NAME 64
 #define MAX_SCOPE_NAME 64
 #define MAX_SCOPES 16
+#define MAX_FORM_VALUE_SCOPES 13
 #define MAX_SIG_LEN 24
 #define VERDICT_TTL_NS (300ULL * 1000000000ULL)
 
@@ -58,6 +59,7 @@ enum verdict_status {
 
 #define MAX_SIGNATURES 32
 #define MAX_AUTOMATON_STATES 512
+#define MAX_SCOPED_STATES 576
 #define MAX_RULES 32
 
 struct signature_pattern {
@@ -234,6 +236,8 @@ struct conn_state {
     __u8 content_type_seen;
     __u8 body_form;
     __u8 body_in_value;
+    __u8 form_percent_state;
+    __u8 form_hex_high;
     __u8 scope_active;
     __u8 content_length_digits;
     __u8 content_length_trailing_space;
@@ -253,6 +257,7 @@ struct conn_state {
     __u32 blocking_rules;
     __u32 rule_seen;
     __u32 scoped_matcher_state;
+    __u32 form_value_matcher_state[MAX_FORM_VALUE_SCOPES];
     __u32 active_scope_id;
     __u32 exact_matcher_state;
     __u32 folded_matcher_state;
@@ -336,7 +341,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, MAX_SCOPES * MAX_AUTOMATON_STATES * 256);
+    __uint(max_entries, MAX_SCOPES * MAX_SCOPED_STATES * 256);
     __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, __u32);
     __type(value, struct automaton_transition);
@@ -348,6 +353,13 @@ struct {
     __type(key, struct scope_key);
     __type(value, __u32);
 } scope_registry SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, MAX_FORM_VALUE_SCOPES);
+    __type(key, __u32);
+    __type(value, __u32);
+} form_value_scope_ids SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -474,36 +486,118 @@ struct parser_ctx {
 static __always_inline int update_request_verdict(struct parser_ctx *ctx, __u32 status, __u32 correlation, __u32 inspection, __u32 tracking);
 static __always_inline void emit_detection(struct parser_ctx *ctx, __u32 sig, __u32 rule_mask, __u32 malicious, __u32 correlated);
 
-static __noinline void inspect_scoped_byte(struct parser_ctx *ctx, __u32 scope_id, char c)
+static __noinline void inspect_scoped_byte_state(struct parser_ctx *ctx, __u32 scope_id, char c, __u32 *matcher_state)
 {
     if (!scope_id) return;
     struct conn_state *state=ctx->state;
-    __u32 key=(scope_id*MAX_AUTOMATON_STATES+state->scoped_matcher_state)*256+(__u8)c;
+    __u32 key=(scope_id*MAX_SCOPED_STATES+*matcher_state)*256+(__u8)c;
     struct automaton_transition *tr=bpf_map_lookup_elem(&scoped_transitions,&key);
     __u32 next=0,matches=0;
     if(tr){next=tr->next_state;matches=tr->matched_signatures;}
-    state->scoped_matcher_state=next;
+    *matcher_state=next;
     if(!matches)return;
     state->matched_signatures |= matches;
     record_predicate_matches(state, matches);
     if (!state->first_signature) state->first_signature = matches;
     state->is_malicious = state->matched_rules != 0;
-    update_request_verdict(ctx, VERDICT_MALICIOUS,
+    update_request_verdict(ctx, state->is_malicious ? VERDICT_MALICIOUS : VERDICT_PENDING,
         state->correlation_known ? CORRELATION_RELIABLE : CORRELATION_UNKNOWN,
         INSPECTION_INCOMPLETE, TRACKING_INCOMPLETE);
     emit_detection(ctx,matches,state->matched_rules,state->is_malicious,state->correlation_known);
 }
+static __always_inline void inspect_scoped_byte(struct parser_ctx *ctx, __u32 scope_id, char c)
+{
+    inspect_scoped_byte_state(ctx, scope_id, c, &ctx->state->scoped_matcher_state);
+}
+struct form_value_scope_ctx { struct parser_ctx *parser; char value; };
+static long inspect_form_value_scope_cb(__u32 index, void *opaque)
+{
+    struct form_value_scope_ctx *ctx=opaque;
+    if(index>=MAX_FORM_VALUE_SCOPES)return 1;
+    __u32 *scope_id=bpf_map_lookup_elem(&form_value_scope_ids,&index);
+    if(!scope_id||!*scope_id)return 1;
+    /* Explicit constant offsets keep verifier bounds known for per-group states. */
+    switch(index) {
+    case 0: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[0]); break;
+    case 1: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[1]); break;
+    case 2: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[2]); break;
+    case 3: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[3]); break;
+    case 4: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[4]); break;
+    case 5: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[5]); break;
+    case 6: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[6]); break;
+    case 7: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[7]); break;
+    case 8: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[8]); break;
+    case 9: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[9]); break;
+    case 10: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[10]); break;
+    case 11: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[11]); break;
+    case 12: inspect_scoped_byte_state(ctx->parser,*scope_id,ctx->value,&ctx->parser->state->form_value_matcher_state[12]); break;
+    default: return 1;
+    }
+    return 0;
+}
 static __always_inline __u32 lookup_scope(const struct scope_key *key);
 static __always_inline void parser_error(struct parser_ctx *ctx, __u16 flags);
-static __always_inline void inspect_form_body_byte(struct parser_ctx *ctx, char c)
+static __always_inline void form_append_decoded(struct parser_ctx *ctx, char c)
 {
     struct conn_state *state=ctx->state;
     if (!state->body_in_value) {
-        if (c == '&') { state->body_scope_key.name_len=0; state->body_scope_key.prefix_len=32; state->body_scope_key.kind=2; state->body_scope_key.pad=0; }
-        else if (c == '=') { state->body_in_value=1; state->active_scope_id=state->body_scope_key.name_len ? lookup_scope(&state->body_scope_key) : 0; state->scoped_matcher_state=0; }
-        else { __u32 n=state->body_scope_key.name_len; if (n>=MAX_SCOPE_NAME) { parser_error(ctx,REQUEST_FLAG_UNSUPPORTED); return; } if(n==0){state->body_scope_key.kind=2; state->body_scope_key.pad=0;} state->body_scope_key.name[n]=c; state->body_scope_key.name_len=n+1; state->body_scope_key.prefix_len=(4+n+1)*8; }
-    } else if (c == '&') { state->body_in_value=0; state->active_scope_id=0; state->scoped_matcher_state=0; state->body_scope_key.name_len=0; state->body_scope_key.prefix_len=32; state->body_scope_key.kind=2; state->body_scope_key.pad=0; }
-    else inspect_scoped_byte(ctx,state->active_scope_id,c);
+        __u32 n=state->body_scope_key.name_len;
+        if (n>=MAX_SCOPE_NAME) { parser_error(ctx,REQUEST_FLAG_UNSUPPORTED); return; }
+        if(n==0){state->body_scope_key.kind=2;state->body_scope_key.pad=0;}
+        state->body_scope_key.name[n]=c;
+        state->body_scope_key.name_len=n+1;
+        state->body_scope_key.prefix_len=(4+n+1)*8;
+        return;
+    }
+    inspect_scoped_byte_state(ctx,state->active_scope_id,c,&state->scoped_matcher_state);
+    struct form_value_scope_ctx value_ctx={.parser=ctx,.value=c};
+    bpf_loop(MAX_FORM_VALUE_SCOPES,inspect_form_value_scope_cb,&value_ctx,0);
+}
+static __always_inline int form_hex_value(char c)
+{
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='a'&&c<='f')return c-'a'+10;
+    if(c>='A'&&c<='F')return c-'A'+10;
+    return -1;
+}
+static __always_inline void reset_form_pair(struct conn_state *state)
+{
+    state->body_in_value=0;
+    state->active_scope_id=0;
+    state->scoped_matcher_state=0;
+    __builtin_memset(state->form_value_matcher_state,0,sizeof(state->form_value_matcher_state));
+    state->body_scope_key.name_len=0;
+    state->body_scope_key.prefix_len=32;
+    state->body_scope_key.kind=2;
+    state->body_scope_key.pad=0;
+}
+static __always_inline void inspect_form_body_byte(struct parser_ctx *ctx, char c)
+{
+    struct conn_state *state=ctx->state;
+    if(state->form_percent_state==0) {
+        /* Form structure is determined from raw bytes, before decoding. */
+        if(c=='&') { reset_form_pair(state); return; }
+        if(c=='='&&!state->body_in_value) {
+            state->body_in_value=1;
+            state->active_scope_id=state->body_scope_key.name_len?lookup_scope(&state->body_scope_key):0;
+            state->scoped_matcher_state=0;
+            __builtin_memset(state->form_value_matcher_state,0,sizeof(state->form_value_matcher_state));
+            return;
+        }
+        if(c=='%') { state->form_percent_state=1; return; }
+        if(c=='+') { form_append_decoded(ctx,' '); return; }
+        form_append_decoded(ctx,c);
+        return;
+    }
+    int nibble=form_hex_value(c);
+    if(nibble<0) { parser_error(ctx,REQUEST_FLAG_MALFORMED); return; }
+    if(state->form_percent_state==1) {
+        state->form_hex_high=(__u8)nibble;
+        state->form_percent_state=2;
+        return;
+    }
+    state->form_percent_state=0;
+    form_append_decoded(ctx,(char)((state->form_hex_high<<4)|(__u8)nibble));
 }
 static __always_inline __u32 lookup_scope(const struct scope_key *key)
 {
@@ -669,6 +763,9 @@ static __always_inline void reset_request(struct conn_state *state)
     state->content_type_seen = 0;
     state->body_form = 0;
     state->body_in_value = 0;
+    state->form_percent_state = 0;
+    state->form_hex_high = 0;
+    __builtin_memset(state->form_value_matcher_state,0,sizeof(state->form_value_matcher_state));
     state->header_scope_key.name_len=0; state->header_scope_key.prefix_len=32; state->header_scope_key.kind=1; state->header_scope_key.pad=0; state->body_scope_key.name_len=0; state->body_scope_key.prefix_len=32; state->body_scope_key.kind=2; state->body_scope_key.pad=0;
     state->scoped_matcher_state = 0;
     state->header_kind = 0;
@@ -832,6 +929,9 @@ static __always_inline int finish_line(struct parser_ctx *ctx)
                     state->body_remaining > MAX_REQUEST_SIZE - state->request_length)
                     state->request_flags |= REQUEST_FLAG_OVERSIZE;
                 state->parser_mode = state->body_form ? PARSER_FORM_BODY : PARSER_BODY;
+                state->form_percent_state = 0;
+                state->form_hex_high = 0;
+                __builtin_memset(state->form_value_matcher_state,0,sizeof(state->form_value_matcher_state));
             } else {
                 complete_request(ctx);
             }
@@ -916,7 +1016,17 @@ static __always_inline long parse_one_byte_inner(__u32 i, void *opaque)
     inspect_request_byte(ctx,c);
     if(state->parser_mode==PARSER_DISABLED)return 0;
     if(state->request_length<0xffffffffU)state->request_length++;if(state->request_length>MAX_REQUEST_SIZE)state->request_flags|=REQUEST_FLAG_OVERSIZE;
-    if(state->parser_mode==PARSER_BODY||state->parser_mode==PARSER_FORM_BODY){if(state->parser_mode==PARSER_FORM_BODY)inspect_form_body_byte(ctx,c);if(state->body_remaining>0)state->body_remaining--;if(state->body_remaining==0)complete_request(ctx);return 0;}
+    if(state->parser_mode==PARSER_BODY||state->parser_mode==PARSER_FORM_BODY){
+        __u32 mode=state->parser_mode;
+        if(mode==PARSER_FORM_BODY)inspect_form_body_byte(ctx,c);
+        if(state->parser_mode==PARSER_DISABLED)return 0;
+        if(state->body_remaining>0)state->body_remaining--;
+        if(state->body_remaining==0) {
+            if(mode==PARSER_FORM_BODY&&state->form_percent_state!=0)parser_error(ctx,REQUEST_FLAG_MALFORMED);
+            else complete_request(ctx);
+        }
+        return 0;
+    }
     parse_http_line_byte(ctx,c);return 0;
 }
 

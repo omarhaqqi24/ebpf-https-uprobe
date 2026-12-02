@@ -1,0 +1,30 @@
+schema_version: 2
+enabled: true
+severity: high
+action:
+  type: block
+id: OJS-XSS-005
+name: Base element with absolute navigation target
+vulnerability: xss
+description: Detects an HTML base href using an absolute or protocol-relative URL in a decoded form value.
+match:
+  any:
+    - id: base-href-absolute-url
+      field: {type: http_body_form_value, group: xss-base}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: <base
+          - wildcard: {min: 0, max: 16, exclude: ["<", ">"]}
+          - literal: href
+          - repeat: {chars: [" ", "\t"], min: 0, max: 4}
+          - literal: "="
+          - repeat: {chars: [" ", "\t"], min: 0, max: 4}
+          - optional:
+              - any_of:
+                  - {literal: "'"}
+                  - {literal: '"'}
+          - any_of:
+              - {literal: "https://"}
+              - {literal: "http://"}
+              - {literal: "//"}

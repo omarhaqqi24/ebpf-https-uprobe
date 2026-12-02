@@ -1,0 +1,24 @@
+schema_version: 2
+enabled: true
+severity: high
+action:
+  type: block
+id: OJS-XSS-001
+name: Inline script with execution indicator
+vulnerability: xss
+description: Detects an inline script element containing a JavaScript execution indicator in one decoded form value.
+match:
+  any:
+    - id: inline-script-execution
+      field: {type: http_body_form_value, group: xss-inline}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: <script
+          - wildcard: {min: 0, max: 8, exclude: ["<", ">"]}
+          - literal: ">"
+          - any_of:
+              - {literal: alert(}
+              - {literal: eval(}
+              - {literal: Function(}
+              - {literal: document.write(}

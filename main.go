@@ -372,7 +372,7 @@ func main() {
 			binary.Size(RequestEvent{}), binary.Size(RawChunkEvent{}), objs.SignaturePatterns.ValueSize(), binary.Size(runtimeSignature{}),
 			objs.RuleConfigs.ValueSize(), binary.Size(runtimeRule{}), objs.AutomatonTransitions.ValueSize(), binary.Size(runtimeAutomatonTransition{}), objs.ScopeRegistry.KeySize(), binary.Size(runtimeScopeKey{}))
 	}
-	if err := applyRules(*rulesDir, objs.SignaturePatterns, objs.RuleConfigs, objs.AutomatonTransitions, objs.ScopedTransitions, objs.ScopeRegistry); err != nil {
+	if err := applyRules(*rulesDir, objs.SignaturePatterns, objs.RuleConfigs, objs.AutomatonTransitions, objs.ScopedTransitions, objs.ScopeRegistry, objs.FormValueScopeIds); err != nil {
 		log.Fatalf("loading WAF rules: %v", err)
 	}
 	parserProgramKey := uint32(0)

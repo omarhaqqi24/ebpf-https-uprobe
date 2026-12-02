@@ -19,8 +19,9 @@ const (
 	maxPatternBytes      = 24
 	maxScopes            = 16
 	maxScopeName         = 64
+	maxFormValueScopes   = 13
 	maxRepeatMax         = 64
-	maxScopedStates      = 512
+	maxScopedStates      = 576
 )
 
 type RuleFile struct {
@@ -46,8 +47,9 @@ type RuleAction struct {
 	Type string `yaml:"type"`
 }
 type RuleScope struct {
-	Type string `yaml:"type"`
-	Name string `yaml:"name"`
+	Type  string `yaml:"type"`
+	Name  string `yaml:"name,omitempty"`
+	Group string `yaml:"group,omitempty"`
 }
 type RuleSignature struct {
 	ID            string             `yaml:"id"`
@@ -69,9 +71,10 @@ type MatcherToken struct {
 	AnyOf       []MatcherToken   `yaml:"any_of,omitempty"`
 }
 type RepeatToken struct {
-	Chars []string `yaml:"chars"`
-	Min   *int     `yaml:"min"`
-	Max   *int     `yaml:"max"`
+	Chars   []string `yaml:"chars,omitempty"`
+	Exclude []string `yaml:"exclude,omitempty"`
+	Min     *int     `yaml:"min"`
+	Max     *int     `yaml:"max"`
 }
 
 type runtimeSignature struct {
@@ -342,11 +345,24 @@ type runtimeScopeKey struct {
 	Name      [maxScopeName]byte
 }
 
+func scopeRegistryName(scope *RuleScope) string {
+	if scope == nil {
+		return ""
+	}
+	if scope.Type == "http_body_form_value" {
+		return scope.Group
+	}
+	return scope.Name
+}
+
 func makeRuntimeScopeKey(k scopeKey) runtimeScopeKey {
 	var v runtimeScopeKey
-	if k.Type == "http_header_value" {
+	switch k.Type {
+	case "http_header_value":
 		v.Kind = 1
-	} else {
+	case "http_body_form_value":
+		v.Kind = 3
+	default:
 		v.Kind = 2
 	}
 	v.NameLen = uint8(len(k.Name))
@@ -364,7 +380,7 @@ func scopeIDMap(rules []RuleFile) (map[scopeKey]uint32, error) {
 					scope = r.Match.Scope
 				}
 				if sig.Matcher != nil && scope != nil {
-					keys[scopeKey{scope.Type, scope.Name}] = true
+					keys[scopeKey{scope.Type, scopeRegistryName(scope)}] = true
 				}
 			}
 		}
@@ -415,7 +431,7 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 				if sigScope == nil {
 					sigScope = r.Match.Scope
 				}
-				if sig.Matcher == nil || sigScope == nil || sigScope.Type != scope.Type || sigScope.Name != scope.Name {
+				if sig.Matcher == nil || sigScope == nil || sigScope.Type != scope.Type || scopeRegistryName(sigScope) != scope.Name {
 					continue
 				}
 				root := len(nodes)
@@ -621,7 +637,7 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 	return out, nil
 }
 
-func applyRules(dir string, patterns, configs, transitions, scoped, scopes *ebpf.Map) error {
+func applyRules(dir string, patterns, configs, transitions, scoped, scopes, formValueScopes *ebpf.Map) error {
 	rules, sigs, ruleConfigs, err := loadRules(dir)
 	if err != nil {
 		return err
@@ -645,6 +661,19 @@ func applyRules(dir string, patterns, configs, transitions, scoped, scopes *ebpf
 		key := makeRuntimeScopeKey(scope)
 		if err := scopes.Update(&key, id, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("loading scope %s/%s: %w", scope.Type, scope.Name, err)
+		}
+	}
+	formIDs, err := formValueScopeIDs(rules, scopeIDs)
+	if err != nil {
+		return err
+	}
+	for i := uint32(0); i < maxFormValueScopes; i++ {
+		var id uint32
+		if int(i) < len(formIDs) {
+			id = formIDs[i]
+		}
+		if err := formValueScopes.Update(&i, id, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("loading generic form-value scope %d: %w", i, err)
 		}
 	}
 	for key, value := range scopedCompiled {
@@ -797,4 +826,42 @@ func matcherHasV2Tokens(tokens []MatcherToken) bool {
 		}
 	}
 	return false
+}
+
+func formValueScopeIDs(rules []RuleFile, ids map[scopeKey]uint32) ([]uint32, error) {
+	keys := make([]scopeKey, 0)
+	for _, r := range rules {
+		if r.Enabled == nil || !*r.Enabled {
+			continue
+		}
+		for _, sig := range r.Signatures {
+			sc := sig.Scope
+			if sc == nil {
+				sc = r.Match.Scope
+			}
+			if sc != nil && sc.Type == "http_body_form_value" {
+				k := scopeKey{sc.Type, scopeRegistryName(sc)}
+				if _, ok := ids[k]; ok {
+					keys = append(keys, k)
+				}
+			}
+		}
+	}
+	seen := map[scopeKey]bool{}
+	uniq := keys[:0]
+	for _, k := range keys {
+		if !seen[k] {
+			seen[k] = true
+			uniq = append(uniq, k)
+		}
+	}
+	sort.Slice(uniq, func(i, j int) bool { return uniq[i].Name < uniq[j].Name })
+	if len(uniq) > maxFormValueScopes {
+		return nil, fmt.Errorf("generic form-value scope groups exceed %d", maxFormValueScopes)
+	}
+	out := make([]uint32, 0, len(uniq))
+	for _, k := range uniq {
+		out = append(out, ids[k])
+	}
+	return out, nil
 }

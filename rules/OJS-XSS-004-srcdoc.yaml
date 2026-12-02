@@ -1,0 +1,31 @@
+schema_version: 2
+enabled: true
+severity: high
+action:
+  type: block
+id: OJS-XSS-004
+name: Encoded HTML script content in srcdoc
+vulnerability: xss
+description: Detects iframe srcdoc content containing a script element represented as HTML or a character reference after one form decode.
+match:
+  any:
+    - id: srcdoc-script-content
+      field: {type: http_body_form_value, group: xss-srcdoc}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: <iframe
+          - wildcard: {min: 0, max: 16, exclude: ["<", ">"]}
+          - literal: srcdoc
+          - repeat: {chars: [" ", "\t"], min: 0, max: 4}
+          - literal: "="
+          - repeat: {chars: [" ", "\t"], min: 0, max: 4}
+          - optional:
+              - any_of:
+                  - {literal: "'"}
+                  - {literal: '"'}
+          - any_of:
+              - {literal: '<script'}
+              - {literal: '&lt;script'}
+              - {literal: '&#60;script'}
+              - {literal: '&#x3c;script'}

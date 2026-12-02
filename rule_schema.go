@@ -153,12 +153,10 @@ func CompileRuleExpression(root RuleExpression) (*CompiledExpression, error) {
 		if e.Field == nil || e.Matcher == nil {
 			return nil, fmt.Errorf("predicate requires field and matcher")
 		}
-		if e.Field.Type != "http_header_value" && e.Field.Type != "http_body_parameter" {
-			return nil, fmt.Errorf("unsupported field type %q", e.Field.Type)
+		if err := validateRuleScope(e.Field); err != nil {
+			return nil, err
 		}
-		if e.Field.Name == "" || len(e.Field.Name) > maxScopeName || !isASCII(e.Field.Name) {
-			return nil, fmt.Errorf("field name must be 1..%d ASCII bytes", maxScopeName)
-		}
+
 		if len(e.Matcher.Tokens) == 0 {
 			return nil, fmt.Errorf("matcher tokens must not be empty")
 		}
@@ -269,6 +267,19 @@ func validateMatcherTokens(m *StructuredMatcher) error {
 				if rt.Max != nil && (*rt.Max < *rt.Min || *rt.Max > maxRepeatMax) {
 					return fmt.Errorf("token %d max must be >= min and <= %d", i, maxRepeatMax)
 				}
+				if t.Wildcard != nil && len(rt.Chars) > 0 {
+					return fmt.Errorf("token %d wildcard cannot combine chars and exclude", i)
+				}
+				if t.Repeat != nil && len(rt.Exclude) > 0 {
+					return fmt.Errorf("token %d repeat cannot use exclude", i)
+				}
+				excluded := map[byte]bool{}
+				for _, ch := range rt.Exclude {
+					if len(ch) != 1 || ch[0] > 127 || excluded[ch[0]] {
+						return fmt.Errorf("token %d wildcard exclude must contain distinct ASCII bytes", i)
+					}
+					excluded[ch[0]] = true
+				}
 				seen := map[byte]bool{}
 				for _, ch := range rt.Chars {
 					if len(ch) != 1 || ch[0] > 127 || seen[ch[0]] {
@@ -335,7 +346,22 @@ func ruleFileFromSchemaV2(v schemaV2Rule, compiled *CompiledExpression) RuleFile
 }
 
 func validateRuleScope(scope *RuleScope) error {
-	if scope == nil || (scope.Type != "http_header_value" && scope.Type != "http_body_parameter") || scope.Name == "" || len(scope.Name) > maxScopeName || !isASCII(scope.Name) {
+	if scope == nil {
+		return fmt.Errorf("field is required")
+	}
+	if scope.Type == "http_body_form_value" {
+		if scope.Name != "" {
+			return fmt.Errorf("http_body_form_value does not take a parameter name")
+		}
+		if len(scope.Group) > maxScopeName || !isASCII(scope.Group) {
+			return fmt.Errorf("form-value group must be at most %d ASCII bytes", maxScopeName)
+		}
+		return nil
+	}
+	if scope.Group != "" {
+		return fmt.Errorf("group is only supported for http_body_form_value")
+	}
+	if (scope.Type != "http_header_value" && scope.Type != "http_body_parameter") || scope.Name == "" || len(scope.Name) > maxScopeName || !isASCII(scope.Name) {
 		return fmt.Errorf("field must use a supported type and an ASCII name of 1..%d bytes", maxScopeName)
 	}
 	return nil

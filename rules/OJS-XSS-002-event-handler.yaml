@@ -1,0 +1,147 @@
+schema_version: 2
+id: OJS-XSS-002
+name: HTML event handler with script execution indicator
+vulnerability: xss
+description: Detects common event-handler and execution sequences within the same bounded HTML element and decoded form value. Matcher groups isolate compilation only; all groups inspect every form field value.
+enabled: true
+severity: high
+match:
+  any:
+    - id: event-onerror-fetch-unquoted
+      field: {type: http_body_form_value, group: xss-event-onerror-fetch-unquoted}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: "onerror"
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '='
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'fetch'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '('
+    - id: event-onerror-fetch-quoted
+      field: {type: http_body_form_value, group: xss-event-onerror-fetch-unquoted}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: "onerror"
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '='
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '"'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'fetch'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '('
+    - id: event-onloade-image
+      field: {type: http_body_form_value, group: xss-event-onload-image}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: "onload"
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '='
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '"'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'new Image'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '()'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '.'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'src'
+    - id: event-ontoggle-fetch-unquoted
+      field: {type: http_body_form_value, group: xss-event-ontoggle-fetch-unquoted}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: "ontoggle"
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '='
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'fetch'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '('
+    - id: event-ontoggle-fetch-quoted
+      field: {type: http_body_form_value, group: xss-event-ontoggle-fetch-unquoted}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: "ontoggle"
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '='
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '"'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'fetch'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '('
+    - id: event-onload-document
+      field: {type: http_body_form_value, group: xss-event-onload-document}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: 'onload'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '='
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '"'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'document'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: '.'
+          - repeat:
+              chars: [" "]
+              min: 0
+          - literal: 'location'
+action:
+  type: block

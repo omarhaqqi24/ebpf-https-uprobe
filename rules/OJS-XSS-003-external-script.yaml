@@ -1,0 +1,31 @@
+schema_version: 2
+enabled: true
+severity: high
+action:
+  type: block
+id: OJS-XSS-003
+name: Script element loading an external resource
+vulnerability: xss
+description: Detects a script element whose src attribute uses an external URL scheme without matching a specific host or path.
+match:
+  any:
+    - id: external-script-source
+      field: {type: http_body_form_value, group: xss-external}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: <script
+          - wildcard: {min: 0, max: 16, exclude: ["<", ">"]}
+          - literal: src
+          - repeat: {chars: [" ", "\t"], min: 0, max: 4}
+          - literal: "="
+          - repeat: {chars: [" ", "\t"], min: 0, max: 4}
+          - optional:
+              - any_of:
+                  - {literal: "'"}
+                  - {literal: '"'}
+          - any_of:
+              - {literal: "https://"}
+              - {literal: "http://"}
+              - {literal: "//"}
+              - {literal: "&#47;&#47;"}

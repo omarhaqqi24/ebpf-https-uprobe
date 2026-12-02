@@ -1,0 +1,45 @@
+schema_version: 2
+id: OJS-XSS-006-numeric-character-reference
+name: Encoded selected HTML punctuation references
+vulnerability: xss
+description: Blocks decimal and hexadecimal HTML numeric references for the selected punctuation bytes, including semicolonless forms.
+enabled: true
+severity: high
+action:
+  type: block
+match:
+  any:
+    - id: decimal-punctuation-reference
+      field: {type: http_body_form_value, group: xss-numeric-entity}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: "&#"
+          - any_of:
+              - {literal: "35"}
+              - {literal: "38"}
+              - {literal: "47"}
+              - {literal: "58"}
+              - {literal: "59"}
+              - {literal: "60"}
+              - {literal: "62"}
+              - {literal: "63"}
+          - optional:
+              - literal: ";"
+    - id: hexadecimal-punctuation-reference
+      field: {type: http_body_form_value, group: xss-numeric-entity}
+      matcher:
+        case_sensitive: false
+        tokens:
+          - literal: "&#x"
+          - any_of:
+              - {literal: "23"}
+              - {literal: "26"}
+              - {literal: "2f"}
+              - {literal: "3a"}
+              - {literal: "3b"}
+              - {literal: "3c"}
+              - {literal: "3e"}
+              - {literal: "3f"}
+          - optional:
+              - literal: ";"
