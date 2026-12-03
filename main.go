@@ -274,9 +274,9 @@ func requestFlagNames(flags uint16) []string {
 	return names
 }
 
-func signatureNames(flags uint32) []string {
+func predicateNames(flags uint32) []string {
 	var names []string
-	for bit, name := range signatureLabels {
+	for bit, name := range predicateLabels {
 		if flags&bit != 0 {
 			names = append(names, name)
 		}
@@ -364,15 +364,15 @@ func main() {
 		os.Exit(1)
 	}
 	if binary.Size(RequestEvent{}) != 368 || binary.Size(RawChunkEvent{}) != 4160 ||
-		objs.SignaturePatterns.ValueSize() != uint32(binary.Size(runtimeSignature{})) ||
-		objs.AutomatonTransitions.ValueSize() != uint32(binary.Size(runtimeAutomatonTransition{})) ||
+		objs.PredicateConfigs.ValueSize() != uint32(binary.Size(runtimePredicate{})) ||
+		objs.ScopedTransitions.ValueSize() != uint32(binary.Size(runtimeAutomatonTransition{})) ||
 		objs.RuleConfigs.ValueSize() != uint32(binary.Size(runtimeRule{})) ||
 		objs.ScopeRegistry.KeySize() != uint32(binary.Size(runtimeScopeKey{})) || objs.ScopeRegistry.ValueSize() != 4 || objs.ParserPrograms.KeySize() != 4 || objs.ParserPrograms.ValueSize() != 4 {
-		log.Fatalf("C/Go BPF ABI mismatch: request=%d raw=%d signature=%d/%d rule=%d/%d automaton=%d/%d scope=%d/%d",
-			binary.Size(RequestEvent{}), binary.Size(RawChunkEvent{}), objs.SignaturePatterns.ValueSize(), binary.Size(runtimeSignature{}),
-			objs.RuleConfigs.ValueSize(), binary.Size(runtimeRule{}), objs.AutomatonTransitions.ValueSize(), binary.Size(runtimeAutomatonTransition{}), objs.ScopeRegistry.KeySize(), binary.Size(runtimeScopeKey{}))
+		log.Fatalf("C/Go BPF ABI mismatch: request=%d raw=%d predicate=%d/%d rule=%d/%d matcher=%d/%d scope=%d/%d",
+			binary.Size(RequestEvent{}), binary.Size(RawChunkEvent{}), objs.PredicateConfigs.ValueSize(), binary.Size(runtimePredicate{}),
+			objs.RuleConfigs.ValueSize(), binary.Size(runtimeRule{}), objs.ScopedTransitions.ValueSize(), binary.Size(runtimeAutomatonTransition{}), objs.ScopeRegistry.KeySize(), binary.Size(runtimeScopeKey{}))
 	}
-	if err := applyRules(*rulesDir, objs.SignaturePatterns, objs.RuleConfigs, objs.AutomatonTransitions, objs.ScopedTransitions, objs.ScopeRegistry, objs.FormValueScopeIds); err != nil {
+	if err := applyRules(*rulesDir, objs.PredicateConfigs, objs.RuleConfigs, objs.ScopedTransitions, objs.ScopeRegistry, objs.FormValueScopeIds); err != nil {
 		log.Fatalf("loading WAF rules: %v", err)
 	}
 	parserProgramKey := uint32(0)
@@ -524,7 +524,7 @@ func main() {
 			if event.Flags != 0 {
 				log.Printf("REQUEST TRACKING DIAGNOSTIC tgid=%d ssl=0x%x seq=%d malicious=%t signature=%s correlation=%s tracking=%s reason=%s",
 					event.TGID, event.SSL, event.RequestSequence, event.IsMalicious != 0,
-					strings.Join(signatureNames(event.MatchedSignatures), ","), correlationName(event.Correlation),
+					strings.Join(predicateNames(event.MatchedSignatures), ","), correlationName(event.Correlation),
 					trackingName(event.Tracking), requestDiagnostic(event.Flags))
 			}
 			// The coordinator records incomplete diagnostics and joins complete raw requests.
@@ -532,7 +532,7 @@ func main() {
 				if event.IsMalicious != 0 {
 					log.Printf("DETECTION tgid=%d ssl=0x%x seq=%d first_signature=%s correlation=%s tracking=%s inspection=%s flags=%s",
 						event.TGID, event.SSL, event.RequestSequence,
-						strings.Join(signatureNames(event.MatchedSignatures), ","), correlationName(event.Correlation),
+						strings.Join(predicateNames(event.MatchedSignatures), ","), correlationName(event.Correlation),
 						trackingName(event.Tracking), inspectionName(event.Inspection), requestDiagnostic(event.Flags))
 				}
 				continue
@@ -543,12 +543,12 @@ func main() {
 			requestVersion := string(event.HTTPVersion[:event.HTTPVersionLength])
 			log.Printf("REQUEST tgid=%d ssl=0x%x seq=%d %s %s %s bytes=%d malicious=%t signatures=[%s] rules=[%s]",
 				event.TGID, event.SSL, event.RequestSequence, requestMethod, requestURI, requestVersion, event.RequestLength,
-				event.IsMalicious != 0, strings.Join(signatureNames(event.MatchedSignatures), ","), strings.Join(ruleNames(event.MatchedRules), ","))
+				event.IsMalicious != 0, strings.Join(predicateNames(event.MatchedSignatures), ","), strings.Join(ruleNames(event.MatchedRules), ","))
 		}
 	}()
 
-	log.Println("eBPF signature detector started; matching runs in kernel space")
-	log.Println("Waiting for signature/rule matches (Ctrl+C to stop)")
+	log.Println("eBPF rule matcher started; matching runs in kernel space")
+	log.Println("Waiting for predicate/rule matches (Ctrl+C to stop)")
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -596,7 +596,7 @@ readLoop:
 		}
 
 		timestamp := time.Now().Format(time.RFC3339Nano)
-		signatures := signatureNames(event.FirstSignature)
+		signatures := predicateNames(event.FirstSignature)
 
 		log.Printf("DETECTION time=%s pid=%d tid=%d ssl=0x%x seq=%d scanned=%d/%d offset=%d first_signature=[%s] correlation=%s flags=%d",
 			timestamp,

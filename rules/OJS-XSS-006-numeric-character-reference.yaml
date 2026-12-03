@@ -1,4 +1,3 @@
-schema_version: 2
 id: OJS-XSS-006-numeric-character-reference
 name: Encoded selected HTML punctuation references
 vulnerability: xss

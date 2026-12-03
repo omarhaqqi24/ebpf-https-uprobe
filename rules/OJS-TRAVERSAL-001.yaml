@@ -1,41 +1,40 @@
-schema_version: 1
 id: OJS-TRAVERSAL-001
 name: Path traversal encodings
 vulnerability: path_traversal
-description: Detects raw and entity-encoded parent path patterns.
+description: Detects raw and entity-encoded parent path sequences in raw HTTP request bytes.
 enabled: true
 severity: high
-match: null
-signatures:
-- id: TRAVERSAL-RAW
-  pattern: ../
-  case_sensitive: true
-- id: TRAVERSAL-BACKSLASH
-  pattern: ..\
-  case_sensitive: true
-- id: TRAVERSAL-XML-DECIMAL-RAW-SLASH
-  pattern: '&#46;&#46;/'
-  case_sensitive: true
-- id: TRAVERSAL-XML-DECIMAL-ENCODED-SLASH
-  pattern: '&#46;&#46;&#47;'
-  case_sensitive: true
-- id: TRAVERSAL-XML-HEX-RAW-SLASH
-  pattern: '&#x2e;&#x2e;/'
-  case_sensitive: true
-- id: TRAVERSAL-XML-HEX-ENCODED-SLASH
-  pattern: '&#x2e;&#x2e;&#x2f;'
-  case_sensitive: true
-- id: TRAVERSAL-RAW-DOT-DECIMAL-SLASH
-  pattern: ..&#47;
-  case_sensitive: true
-- id: TRAVERSAL-RAW-DOT-HEX-SLASH
-  pattern: ..&#x2f;
-  case_sensitive: true
-- id: TRAVERSAL-NAMED-ENTITIES
-  pattern: '&dot;&dot;&slash;'
-  case_sensitive: true
-- id: TRAVERSAL-UPPER-HEX
-  pattern: '&#x2E;&#x2E;&#x2F;'
-  case_sensitive: true
+match:
+  any:
+    - id: TRAVERSAL-RAW
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "../"}]}
+    - id: TRAVERSAL-BACKSLASH
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: '..\'}]}
+    - id: TRAVERSAL-XML-DECIMAL-RAW-SLASH
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "&#46;&#46;/"}]}
+    - id: TRAVERSAL-XML-DECIMAL-ENCODED-SLASH
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "&#46;&#46;&#47;"}]}
+    - id: TRAVERSAL-XML-HEX-RAW-SLASH
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "&#x2e;&#x2e;/"}]}
+    - id: TRAVERSAL-XML-HEX-ENCODED-SLASH
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "&#x2e;&#x2e;&#x2f;"}]}
+    - id: TRAVERSAL-RAW-DOT-DECIMAL-SLASH
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "..&#47;"}]}
+    - id: TRAVERSAL-RAW-DOT-HEX-SLASH
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "..&#x2f;"}]}
+    - id: TRAVERSAL-NAMED-ENTITIES
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "&dot;&dot;&slash;"}]}
+    - id: TRAVERSAL-UPPER-HEX
+      field: {type: http_request}
+      matcher: {case_sensitive: true, tokens: [{literal: "&#x2E;&#x2E;&#x2F;"}]}
 action:
   type: block

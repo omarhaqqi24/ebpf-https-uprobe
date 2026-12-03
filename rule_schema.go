@@ -20,67 +20,63 @@ const (
 )
 
 type RuleExpression struct {
-	ID      string             `yaml:"id,omitempty"`
-	All     []RuleExpression   `yaml:"all,omitempty"`
-	Any     []RuleExpression   `yaml:"any,omitempty"`
-	Field   *RuleScope         `yaml:"field,omitempty"`
-	Matcher *StructuredMatcher `yaml:"matcher,omitempty"`
-}
-
-type schemaV2Rule struct {
-	SchemaVersion int            `yaml:"schema_version"`
-	ID            string         `yaml:"id"`
-	Name          string         `yaml:"name"`
-	Description   string         `yaml:"description"`
-	Vulnerability string         `yaml:"vulnerability"`
-	Tags          []string       `yaml:"tags"`
-	Severity      string         `yaml:"severity"`
-	Enabled       *bool          `yaml:"enabled"`
-	Match         RuleExpression `yaml:"match"`
-	Action        RuleAction     `yaml:"action"`
+	ID      string           `yaml:"id,omitempty"`
+	All     []RuleExpression `yaml:"all,omitempty"`
+	Any     []RuleExpression `yaml:"any,omitempty"`
+	Field   *RuleScope       `yaml:"field,omitempty"`
+	Matcher *Matcher         `yaml:"matcher,omitempty"`
 }
 
 type CompiledExpression struct {
 	Root         RuleExpression
 	PredicateIDs []string
 	Fields       []RuleScope
+	Predicates   []RulePredicate
 	Clauses      []uint32
 }
 
-// decodeSchemaV2 strictly decodes, validates, and compiles a schema-v2 rule.
-func decodeSchemaV2(data []byte) (schemaV2Rule, *CompiledExpression, error) {
-	var rule schemaV2Rule
+// decodeRule decodes and validates the single canonical rule format.
+func decodeRule(data []byte) (RuleFile, error) {
 	dec := yaml.NewDecoder(strings.NewReader(string(data)))
 	dec.KnownFields(true)
+	var rule RuleFile
 	if err := dec.Decode(&rule); err != nil {
-		return rule, nil, err
+		return rule, err
 	}
 	var extra any
 	if err := dec.Decode(&extra); err == nil {
-		return rule, nil, fmt.Errorf("multiple YAML documents are not allowed")
+		return rule, fmt.Errorf("multiple YAML documents are not allowed")
 	} else if err != io.EOF {
-		return rule, nil, err
+		return rule, err
 	}
-	if rule.SchemaVersion != 2 {
-		return rule, nil, fmt.Errorf("schema_version must be 2")
+	rule.ID = strings.TrimSpace(rule.ID)
+	rule.Name = strings.TrimSpace(rule.Name)
+	if rule.ID == "" {
+		return rule, fmt.Errorf("id is required")
 	}
-	if rule.ID == "" || rule.Name == "" {
-		return rule, nil, fmt.Errorf("id and name are required")
+	if rule.Name == "" {
+		return rule, fmt.Errorf("name is required")
 	}
 	if rule.Enabled == nil {
-		return rule, nil, fmt.Errorf("enabled is required")
+		return rule, fmt.Errorf("enabled is required")
 	}
 	if rule.Action.Type != "detect" && rule.Action.Type != "block" {
-		return rule, nil, fmt.Errorf("action.type must be detect or block")
+		return rule, fmt.Errorf("action.type must be explicit and must be detect or block")
 	}
-	if rule.Severity != "" && rule.Severity != "low" && rule.Severity != "medium" && rule.Severity != "high" && rule.Severity != "critical" {
-		return rule, nil, fmt.Errorf("invalid severity %q", rule.Severity)
+	sev := strings.ToLower(strings.TrimSpace(rule.Severity))
+	if sev != "" && sev != "low" && sev != "medium" && sev != "high" && sev != "critical" {
+		return rule, fmt.Errorf("invalid severity %q", rule.Severity)
 	}
 	compiled, err := CompileRuleExpression(rule.Match)
 	if err != nil {
-		return rule, nil, err
+		return rule, err
 	}
-	return rule, compiled, nil
+	rule.CompiledExpression = compiled
+	rule.Predicates = append([]RulePredicate(nil), compiled.Predicates...)
+	for i := range rule.Predicates {
+		normalizeRuleScope(&rule.Predicates[i].Field)
+	}
+	return rule, nil
 }
 
 // CompileRuleExpression validates a bounded boolean AST and compiles it to DNF.
@@ -108,6 +104,9 @@ func CompileRuleExpression(root RuleExpression) (*CompiledExpression, error) {
 			return nil, fmt.Errorf("expression node cannot contain both all and any")
 		}
 		if groups == 1 {
+			if e.ID != "" {
+				return nil, fmt.Errorf("logical group cannot define predicate id")
+			}
 			if e.Field != nil || e.Matcher != nil {
 				return nil, fmt.Errorf("logical group cannot also define a predicate")
 			}
@@ -165,7 +164,7 @@ func CompileRuleExpression(root RuleExpression) (*CompiledExpression, error) {
 		}
 		id := strings.TrimSpace(e.ID)
 		if id == "" {
-			id = fmt.Sprintf("predicate-%02d", len(compiled.PredicateIDs))
+			return nil, fmt.Errorf("predicate id is required")
 		}
 		if ids[id] {
 			return nil, fmt.Errorf("duplicate predicate id %q", id)
@@ -181,6 +180,7 @@ func CompileRuleExpression(root RuleExpression) (*CompiledExpression, error) {
 			field.Name = strings.ToLower(field.Name)
 		}
 		compiled.Fields = append(compiled.Fields, field)
+		compiled.Predicates = append(compiled.Predicates, RulePredicate{ID: id, Field: field, Matcher: e.Matcher})
 		return []uint32{uint32(1) << index}, nil
 	}
 	dnf, err := visit(&compiled.Root, 1)
@@ -207,7 +207,7 @@ func EvaluateCompiledExpression(expr *CompiledExpression, matched uint32) bool {
 	return false
 }
 
-func validateMatcherTokens(m *StructuredMatcher) error {
+func validateMatcherTokens(m *Matcher) error {
 	if m == nil || len(m.Tokens) == 0 {
 		return fmt.Errorf("matcher tokens must not be empty")
 	}
@@ -319,50 +319,31 @@ func validateMatcherTokens(m *StructuredMatcher) error {
 	return validate(m.Tokens, 1)
 }
 
-func ruleFileFromSchemaV2(v schemaV2Rule, compiled *CompiledExpression) RuleFile {
-	r := RuleFile{SchemaVersion: 2, ID: v.ID, Name: v.Name, Description: v.Description, Vulnerability: v.Vulnerability, Tags: v.Tags, Severity: v.Severity, Enabled: v.Enabled, Action: v.Action, CompiledExpression: compiled}
-	index := 0
-	var collect func(RuleExpression)
-	collect = func(e RuleExpression) {
-		if e.Field != nil && e.Matcher != nil {
-			id := strings.TrimSpace(e.ID)
-			if id == "" {
-				id = compiled.PredicateIDs[index]
-			}
-			field := *e.Field
-			r.Signatures = append(r.Signatures, RuleSignature{ID: id, Matcher: e.Matcher, Scope: &field})
-			index++
-			return
-		}
-		for _, child := range e.All {
-			collect(child)
-		}
-		for _, child := range e.Any {
-			collect(child)
-		}
-	}
-	collect(v.Match)
-	return r
-}
-
 func validateRuleScope(scope *RuleScope) error {
 	if scope == nil {
 		return fmt.Errorf("field is required")
 	}
-	if scope.Type == "http_body_form_value" {
+	switch scope.Type {
+	case "http_header_value", "http_body_parameter":
+		if scope.Group != "" {
+			return fmt.Errorf("%s does not accept group", scope.Type)
+		}
+		if scope.Name == "" || len(scope.Name) > maxScopeName || !isASCII(scope.Name) {
+			return fmt.Errorf("%s requires an ASCII name of 1..%d bytes", scope.Type, maxScopeName)
+		}
+	case "http_body_form_value":
 		if scope.Name != "" {
 			return fmt.Errorf("http_body_form_value does not take a parameter name")
 		}
 		if len(scope.Group) > maxScopeName || !isASCII(scope.Group) {
 			return fmt.Errorf("form-value group must be at most %d ASCII bytes", maxScopeName)
 		}
-		return nil
-	}
-	if scope.Group != "" {
-		return fmt.Errorf("group is only supported for http_body_form_value")
-	}
-	if (scope.Type != "http_header_value" && scope.Type != "http_body_parameter") || scope.Name == "" || len(scope.Name) > maxScopeName || !isASCII(scope.Name) {
-		return fmt.Errorf("field must use a supported type and an ASCII name of 1..%d bytes", maxScopeName)
+	case "http_request":
+		if scope.Name != "" || scope.Group != "" {
+			return fmt.Errorf("http_request does not accept name or group")
+		}
+	default:
+		return fmt.Errorf("unsupported field type %q", scope.Type)
 	}
 	return nil
 }

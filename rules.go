@@ -2,21 +2,17 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/cilium/ebpf"
-	"gopkg.in/yaml.v3"
 )
 
 const (
-	maxRuntimeSignatures = 32
+	maxRuntimePredicates = 32
 	maxRuntimeRules      = 32
-	maxPatternBytes      = 24
 	maxScopes            = 16
 	maxScopeName         = 64
 	maxFormValueScopes   = 13
@@ -25,7 +21,6 @@ const (
 )
 
 type RuleFile struct {
-	SchemaVersion      int                 `yaml:"schema_version"`
 	Tags               []string            `yaml:"tags"`
 	Action             RuleAction          `yaml:"action"`
 	ID                 string              `yaml:"id"`
@@ -34,14 +29,9 @@ type RuleFile struct {
 	Description        string              `yaml:"description"`
 	Enabled            *bool               `yaml:"enabled"`
 	Severity           string              `yaml:"severity"`
-	Match              RuleMatch           `yaml:"match"`
-	Signatures         []RuleSignature     `yaml:"signatures"`
+	Match              RuleExpression      `yaml:"match"`
+	Predicates         []RulePredicate     `yaml:"-"`
 	CompiledExpression *CompiledExpression `yaml:"-"`
-}
-type RuleMatch struct {
-	Scope *RuleScope       `yaml:"scope"`
-	All   []RuleExpression `yaml:"all,omitempty"`
-	Any   []RuleExpression `yaml:"any,omitempty"`
 }
 type RuleAction struct {
 	Type string `yaml:"type"`
@@ -51,14 +41,12 @@ type RuleScope struct {
 	Name  string `yaml:"name,omitempty"`
 	Group string `yaml:"group,omitempty"`
 }
-type RuleSignature struct {
-	ID            string             `yaml:"id"`
-	Pattern       string             `yaml:"pattern"`
-	CaseSensitive *bool              `yaml:"case_sensitive"`
-	Matcher       *StructuredMatcher `yaml:"matcher"`
-	Scope         *RuleScope         `yaml:"-"`
+type RulePredicate struct {
+	ID      string    `yaml:"id"`
+	Field   RuleScope `yaml:"field"`
+	Matcher *Matcher  `yaml:"matcher"`
 }
-type StructuredMatcher struct {
+type Matcher struct {
 	CaseSensitive *bool          `yaml:"case_sensitive,omitempty"`
 	Tokens        []MatcherToken `yaml:"tokens"`
 }
@@ -77,16 +65,13 @@ type RepeatToken struct {
 	Max     *int     `yaml:"max"`
 }
 
-type runtimeSignature struct {
-	RuleIndex     uint32
-	Enabled       uint8
-	CaseSensitive uint8
-	PatternLen    uint8
-	Pad           uint8
-	Pattern       [maxPatternBytes]byte
+type runtimePredicate struct {
+	RuleIndex uint32
+	Enabled   uint8
+	Pad       [3]byte
 }
 type runtimeRule struct {
-	SignatureMask uint32
+	PredicateMask uint32
 	Enabled       uint8
 	Action        uint8
 	ClauseCount   uint8
@@ -94,23 +79,16 @@ type runtimeRule struct {
 	ClauseMasks   [maxExprClauses]uint32
 }
 type runtimeAutomatonTransition struct {
-	NextState     uint32
-	Matches       uint32
-	Rules         uint32
-	BlockingRules uint32
-}
-type automatonNode struct {
-	next   map[byte]int
-	fail   int
-	output runtimeAutomatonTransition
+	NextState  uint32
+	Predicates uint32
 }
 
-var signatureLabels = map[uint32]string{}
+var predicateLabels = map[uint32]string{}
 var ruleLabels = map[uint32]string{}
 var ruleSeverities = map[uint32]string{}
 
-func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error) {
-	signatureLabels = map[uint32]string{}
+func loadRules(dir string) ([]RuleFile, []runtimePredicate, []runtimeRule, error) {
+	predicateLabels = map[uint32]string{}
 	ruleLabels = map[uint32]string{}
 	ruleSeverities = map[uint32]string{}
 	files, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
@@ -127,107 +105,40 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 		return nil, nil, nil, fmt.Errorf("no YAML rule files found in %s", dir)
 	}
 	rules := make([]RuleFile, 0, len(files))
-	runtimeSigs := make([]runtimeSignature, 0, maxRuntimeSignatures)
+	predicates := make([]runtimePredicate, 0, maxRuntimePredicates)
 	runtimeRules := make([]runtimeRule, 0, maxRuntimeRules)
 	seenRules := map[string]bool{}
-	seenSignatures := map[string]bool{}
+	seenPredicateIDs := map[string]bool{}
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
 		}
-		var marker struct {
-			SchemaVersion int `yaml:"schema_version"`
-		}
-		if err := yaml.Unmarshal(data, &marker); err != nil {
+		rule, err := decodeRule(data)
+		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
 		}
-		var rule RuleFile
-		if marker.SchemaVersion == 2 {
-			v2, compiled, err := decodeSchemaV2(data)
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
+		if seenRules[rule.ID] {
+			return nil, nil, nil, fmt.Errorf("%s: duplicate rule id %q", file, rule.ID)
+		}
+		for _, pred := range rule.Predicates {
+			if seenPredicateIDs[pred.ID] {
+				return nil, nil, nil, fmt.Errorf("%s rule %s: duplicate predicate id %q", file, rule.ID, pred.ID)
 			}
-			rule = ruleFileFromSchemaV2(v2, compiled)
-		} else {
-			if marker.SchemaVersion != 0 && marker.SchemaVersion != 1 {
-				return nil, nil, nil, fmt.Errorf("%s: unsupported schema_version %d", file, marker.SchemaVersion)
-			}
-			dec := yaml.NewDecoder(strings.NewReader(string(data)))
-			dec.KnownFields(true)
-			if err := dec.Decode(&rule); err != nil {
-				return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
-			}
-			var extra any
-			if err := dec.Decode(&extra); err == nil {
-				return nil, nil, nil, fmt.Errorf("%s: multiple YAML documents are not allowed", file)
-			} else if err != io.EOF {
-				return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
-			}
-			if len(rule.Match.All) > 0 || len(rule.Match.Any) > 0 {
-				return nil, nil, nil, fmt.Errorf("%s: schema v1 does not support boolean groups; use schema v2", file)
-			}
-			for _, legacySig := range rule.Signatures {
-				if legacySig.Matcher != nil && (legacySig.Matcher.CaseSensitive != nil || matcherHasV2Tokens(legacySig.Matcher.Tokens)) {
-					return nil, nil, nil, fmt.Errorf("%s: new structured matcher operators require schema v2", file)
-				}
-			}
+			seenPredicateIDs[pred.ID] = true
 		}
-		rule.ID = strings.TrimSpace(rule.ID)
-		rule.Name = strings.TrimSpace(rule.Name)
-		rule.Vulnerability = strings.TrimSpace(rule.Vulnerability)
-		if rule.ID == "" || seenRules[rule.ID] {
-			return nil, nil, nil, fmt.Errorf("%s: id is empty or duplicated: %q", file, rule.ID)
-		}
-		if rule.Name == "" {
-			return nil, nil, nil, fmt.Errorf("%s: name is required", file)
-		}
-		if rule.SchemaVersion != 0 && rule.SchemaVersion != 1 && rule.SchemaVersion != 2 {
-			return nil, nil, nil, fmt.Errorf("%s: unsupported schema_version %d", file, rule.SchemaVersion)
-		}
-		if rule.SchemaVersion == 2 && rule.Action.Type != "detect" && rule.Action.Type != "block" {
-			return nil, nil, nil, fmt.Errorf("%s: schema v2 action.type must be detect or block", file)
-		}
-		if rule.SchemaVersion == 0 && rule.Action.Type == "" {
-			rule.Action.Type = "detect"
-		}
-		if rule.Action.Type != "detect" && rule.Action.Type != "block" {
-			return nil, nil, nil, fmt.Errorf("%s: action.type must be detect or block", file)
-		}
-		severity := strings.ToLower(strings.TrimSpace(rule.Severity))
-		if severity != "" && severity != "low" && severity != "medium" && severity != "high" && severity != "critical" {
-			return nil, nil, nil, fmt.Errorf("%s: severity must be low, medium, high, critical, or omitted", file)
-		}
-		if rule.Enabled == nil {
-			return nil, nil, nil, fmt.Errorf("%s: enabled is required", file)
-		}
-		if rule.Match.Scope != nil {
-			normalizeRuleScope(rule.Match.Scope)
-		}
-		for i := range rule.Signatures {
-			sc := rule.Signatures[i].Scope
-			if sc == nil {
-				sc = rule.Match.Scope
-				rule.Signatures[i].Scope = sc
-			}
-			if rule.Signatures[i].Matcher != nil {
-				if sc == nil {
-					return nil, nil, nil, fmt.Errorf("%s: structured matcher requires a field scope", file)
-				}
-				if err := validateRuleScope(sc); err != nil {
-					return nil, nil, nil, fmt.Errorf("%s: %w", file, err)
-				}
-				normalizeRuleScope(sc)
-			}
-		}
-		if len(rule.Signatures) == 0 || len(rule.Signatures) > maxRuntimeSignatures {
-			return nil, nil, nil, fmt.Errorf("%s: signatures must contain 1..%d items", file, maxRuntimeSignatures)
+		if len(predicates)+len(rule.Predicates) > maxRuntimePredicates {
+			return nil, nil, nil, fmt.Errorf("%s: total predicates exceed %d", file, maxRuntimePredicates)
 		}
 		if len(rules) >= maxRuntimeRules {
 			return nil, nil, nil, fmt.Errorf("%s: exceeds %d rules", file, maxRuntimeRules)
 		}
+		if len(rule.Predicates) == 0 {
+			return nil, nil, nil, fmt.Errorf("%s rule %s: match must contain predicates", file, rule.ID)
+		}
 		seenRules[rule.ID] = true
 		ruleIndex := uint32(len(rules))
+		predicateBase := uint32(len(predicates))
 		rules = append(rules, rule)
 		rr := runtimeRule{Enabled: 1}
 		if !*rule.Enabled {
@@ -236,85 +147,36 @@ func loadRules(dir string) ([]RuleFile, []runtimeSignature, []runtimeRule, error
 		if rule.Action.Type == "block" {
 			rr.Action = 1
 		}
-		localIDs := map[string]bool{}
-		signatureBase := uint32(len(runtimeSigs))
-		for _, item := range rule.Signatures {
-			sigID := strings.TrimSpace(item.ID)
-			if sigID == "" || localIDs[sigID] || seenSignatures[sigID] {
-				return nil, nil, nil, fmt.Errorf("%s: signature id is empty or duplicated: %q", file, sigID)
-			}
-			localIDs[sigID] = true
-			seenSignatures[sigID] = true
-			if (item.Pattern == "") == (item.Matcher == nil) {
-				return nil, nil, nil, fmt.Errorf("%s: signature %s must define exactly one of pattern or matcher", file, sigID)
-			}
-			pat := []byte(item.Pattern)
-			if item.Matcher == nil {
-				if len(pat) == 0 || len(pat) > maxPatternBytes {
-					return nil, nil, nil, fmt.Errorf("%s: signature %s pattern length invalid", file, sigID)
-				}
-				for _, b := range pat {
-					if b > 0x7f {
-						return nil, nil, nil, fmt.Errorf("%s: pattern must be ASCII", file)
-					}
-				}
-			} else if item.Scope == nil || len(item.Matcher.Tokens) == 0 {
-				return nil, nil, nil, fmt.Errorf("%s: structured matcher needs a field scope for %s", file, sigID)
-			} else {
-				if err := validateMatcherTokens(item.Matcher); err != nil {
-					return nil, nil, nil, fmt.Errorf("%s: signature %s: %w", file, sigID, err)
-				}
-			}
-			if len(runtimeSigs) >= maxRuntimeSignatures {
-				return nil, nil, nil, fmt.Errorf("%s: exceeds %d total signatures", file, maxRuntimeSignatures)
-			}
-			cs := true
-			if item.CaseSensitive != nil {
-				cs = *item.CaseSensitive
-			}
-			sigIndex := uint32(len(runtimeSigs))
-			bit := uint32(1) << sigIndex
-			rs := runtimeSignature{RuleIndex: ruleIndex, Enabled: 1, PatternLen: uint8(len(pat)), CaseSensitive: 1}
+		for pi, predicate := range rule.Predicates {
+			predIndex := predicateBase + uint32(pi)
+			bit := uint32(1) << predIndex
+			pred := runtimePredicate{RuleIndex: ruleIndex, Enabled: 1}
 			if !*rule.Enabled {
-				rs.Enabled = 0
+				pred.Enabled = 0
 			}
-			if !cs {
-				rs.CaseSensitive = 0
-			}
-			for i, b := range pat {
-				rs.Pattern[len(pat)-1-i] = b
-			}
-			runtimeSigs = append(runtimeSigs, rs)
-			rr.SignatureMask |= bit
-			label := rule.ID + "/" + sigID
-			signatureLabels[bit] = label
-
+			predicates = append(predicates, pred)
+			rr.PredicateMask |= bit
+			predicateLabels[bit] = rule.ID + "/" + predicate.ID
 		}
-		if rule.CompiledExpression != nil {
-			if len(rule.CompiledExpression.Clauses) > maxExprClauses {
-				return nil, nil, nil, fmt.Errorf("%s: expression exceeds %d clauses", file, maxExprClauses)
-			}
-			rr.ClauseCount = uint8(len(rule.CompiledExpression.Clauses))
-			for ci, localMask := range rule.CompiledExpression.Clauses {
-				var globalMask uint32
-				for pi := range rule.Signatures {
-					if localMask&(uint32(1)<<uint(pi)) != 0 {
-						globalMask |= uint32(1) << (signatureBase + uint32(pi))
-					}
+		compiled := rule.CompiledExpression
+		if len(compiled.Clauses) > maxExprClauses {
+			return nil, nil, nil, fmt.Errorf("%s rule %s: expression exceeds %d clauses", file, rule.ID, maxExprClauses)
+		}
+		rr.ClauseCount = uint8(len(compiled.Clauses))
+		for ci, localMask := range compiled.Clauses {
+			var globalMask uint32
+			for pi := range rule.Predicates {
+				if localMask&(uint32(1)<<uint(pi)) != 0 {
+					globalMask |= uint32(1) << (predicateBase + uint32(pi))
 				}
-				rr.ClauseMasks[ci] = globalMask
 			}
-		} else {
-			for pi := range rule.Signatures {
-				rr.ClauseMasks[pi] = uint32(1) << (signatureBase + uint32(pi))
-				rr.ClauseCount++
-			}
+			rr.ClauseMasks[ci] = globalMask
 		}
 		runtimeRules = append(runtimeRules, rr)
 		ruleLabels[1<<ruleIndex] = rule.ID
 		ruleSeverities[1<<ruleIndex] = rule.Severity
 	}
-	return rules, runtimeSigs, runtimeRules, nil
+	return rules, predicates, runtimeRules, nil
 }
 
 func asciiLower(b byte) byte {
@@ -362,6 +224,8 @@ func makeRuntimeScopeKey(k scopeKey) runtimeScopeKey {
 		v.Kind = 1
 	case "http_body_form_value":
 		v.Kind = 3
+	case "http_request":
+		v.Kind = 4
 	default:
 		v.Kind = 2
 	}
@@ -374,12 +238,9 @@ func scopeIDMap(rules []RuleFile) (map[scopeKey]uint32, error) {
 	keys := map[scopeKey]bool{}
 	for _, r := range rules {
 		if r.Enabled != nil && *r.Enabled {
-			for _, sig := range r.Signatures {
-				scope := sig.Scope
-				if scope == nil {
-					scope = r.Match.Scope
-				}
-				if sig.Matcher != nil && scope != nil {
+			for _, pred := range r.Predicates {
+				scope := &pred.Field
+				if pred.Matcher != nil {
 					keys[scopeKey{scope.Type, scopeRegistryName(scope)}] = true
 				}
 			}
@@ -424,14 +285,11 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 			}
 			base := uint32(0)
 			for j := 0; j < ri; j++ {
-				base += uint32(len(rules[j].Signatures))
+				base += uint32(len(rules[j].Predicates))
 			}
-			for si, sig := range r.Signatures {
-				sigScope := sig.Scope
-				if sigScope == nil {
-					sigScope = r.Match.Scope
-				}
-				if sig.Matcher == nil || sigScope == nil || sigScope.Type != scope.Type || scopeRegistryName(sigScope) != scope.Name {
+			for si, pred := range r.Predicates {
+				sigScope := &pred.Field
+				if pred.Matcher == nil || sigScope.Type != scope.Type || scopeRegistryName(sigScope) != scope.Name {
 					continue
 				}
 				root := len(nodes)
@@ -439,8 +297,8 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 				nodes = append(nodes, node{edge: map[byte][]int{}})
 				cur := root
 				caseSensitive := true
-				if sig.Matcher.CaseSensitive != nil {
-					caseSensitive = *sig.Matcher.CaseSensitive
+				if pred.Matcher.CaseSensitive != nil {
+					caseSensitive = *pred.Matcher.CaseSensitive
 				}
 				var compileSequence func(int, []MatcherToken, int) (int, error)
 				compileSequence = func(from int, tokens []MatcherToken, depth int) (int, error) {
@@ -475,8 +333,21 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 						if repeat != nil {
 							set := func(src, dst int) {
 								if wildcard {
+									excluded := [256]bool{}
+									for _, ch := range repeat.Exclude {
+										b := ch[0]
+										excluded[b] = true
+										if !caseSensitive && b >= 'A' && b <= 'Z' {
+											excluded[b+('a'-'A')] = true
+										}
+										if !caseSensitive && b >= 'a' && b <= 'z' {
+											excluded[b-('a'-'A')] = true
+										}
+									}
 									for v := 0; v < 256; v++ {
-										nodes[src].edge[byte(v)] = append(nodes[src].edge[byte(v)], dst)
+										if !excluded[byte(v)] {
+											nodes[src].edge[byte(v)] = append(nodes[src].edge[byte(v)], dst)
+										}
 									}
 								} else {
 									for _, ch := range repeat.Chars {
@@ -548,7 +419,7 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 					}
 					return current, nil
 				}
-				finish, err := compileSequence(cur, sig.Matcher.Tokens, 1)
+				finish, err := compileSequence(cur, pred.Matcher.Tokens, 1)
 				if err != nil {
 					return nil, err
 				}
@@ -556,11 +427,7 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 				if len(nodes) > maxScopedNFAStates {
 					return nil, fmt.Errorf("scope %s/%s matcher exceeds %d NFA nodes", scope.Type, scope.Name, maxScopedNFAStates)
 				}
-				nodes[cur].output.Matches = 1 << (base + uint32(si))
-				nodes[cur].output.Rules = 1 << uint32(ri)
-				if r.Action.Type == "block" {
-					nodes[cur].output.BlockingRules |= 1 << uint32(ri)
-				}
+				nodes[cur].output.Predicates = 1 << (base + uint32(si))
 			}
 		}
 		if len(roots) == 0 {
@@ -624,9 +491,7 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 				tr := runtimeAutomatonTransition{NextState: uint32(n)}
 				for i, on := range next {
 					if on {
-						tr.Matches |= nodes[i].output.Matches
-						tr.Rules |= nodes[i].output.Rules
-						tr.BlockingRules |= nodes[i].output.BlockingRules
+						tr.Predicates |= nodes[i].output.Predicates
 					}
 				}
 				mapKey := (id*maxScopedStates+uint32(st))*256 + uint32(v)
@@ -637,12 +502,8 @@ func buildScopedTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransi
 	return out, nil
 }
 
-func applyRules(dir string, patterns, configs, transitions, scoped, scopes, formValueScopes *ebpf.Map) error {
-	rules, sigs, ruleConfigs, err := loadRules(dir)
-	if err != nil {
-		return err
-	}
-	compiled, err := buildAutomatonTransitions(rules)
+func applyRules(dir string, predicateMap, configs, scoped, scopes, formValueScopes *ebpf.Map) error {
+	rules, predicates, ruleConfigs, err := loadRules(dir)
 	if err != nil {
 		return err
 	}
@@ -678,21 +539,16 @@ func applyRules(dir string, patterns, configs, transitions, scoped, scopes, form
 	}
 	for key, value := range scopedCompiled {
 		if err := scoped.Update(key, value, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("loading scoped transition %d: %w", key, err)
+			return fmt.Errorf("loading matcher transition %d: %w", key, err)
 		}
 	}
-	for key, value := range compiled {
-		if err := transitions.Update(key, value, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("loading automaton transition %d: %w", key, err)
+	for i := uint32(0); i < maxRuntimePredicates; i++ {
+		var v runtimePredicate
+		if int(i) < len(predicates) {
+			v = predicates[i]
 		}
-	}
-	for i := uint32(0); i < maxRuntimeSignatures; i++ {
-		var v runtimeSignature
-		if int(i) < len(sigs) {
-			v = sigs[i]
-		}
-		if err := patterns.Update(i, v, ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("loading signature index %d: %w", i, err)
+		if err := predicateMap.Update(i, v, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("loading predicate index %d: %w", i, err)
 		}
 	}
 	for i := uint32(0); i < maxRuntimeRules; i++ {
@@ -704,128 +560,8 @@ func applyRules(dir string, patterns, configs, transitions, scoped, scopes, form
 			return fmt.Errorf("loading rule index %d: %w", i, err)
 		}
 	}
-	log.Printf("loaded eBPF rules=%d signatures=%d structured_scopes=%d", len(rules), len(sigs), len(scopeIDs))
+	log.Printf("loaded eBPF rules=%d predicates=%d scopes=%d", len(rules), len(predicates), len(scopeIDs))
 	return nil
-}
-
-func buildAutomatonTransitions(rules []RuleFile) (map[uint32]runtimeAutomatonTransition, error) {
-	transitions := make(map[uint32]runtimeAutomatonTransition)
-	for mode := 0; mode < 2; mode++ {
-		nodes := []automatonNode{{next: make(map[byte]int)}}
-		sigIndex := uint32(0)
-		for ruleIndex, rule := range rules {
-			ruleEnabled := rule.Enabled != nil && *rule.Enabled
-			for _, signature := range rule.Signatures {
-				if signature.Matcher != nil {
-					sigIndex++
-					continue
-				}
-				caseSensitive := signature.CaseSensitive == nil || *signature.CaseSensitive
-				if ruleEnabled && caseSensitive == (mode == 0) {
-					state := 0
-					for _, char := range []byte(signature.Pattern) {
-						if mode == 1 {
-							char = asciiLower(char)
-						}
-						next, ok := nodes[state].next[char]
-						if !ok {
-							if len(nodes) >= 512 {
-								return nil, fmt.Errorf("rule set exceeds 512 states in the signature automaton")
-							}
-							next = len(nodes)
-							nodes[state].next[char] = next
-							nodes = append(nodes, automatonNode{next: make(map[byte]int)})
-						}
-						state = next
-					}
-					nodes[state].output.Matches |= uint32(1) << sigIndex
-					nodes[state].output.Rules |= uint32(1) << uint32(ruleIndex)
-					if rule.Action.Type == "block" {
-						nodes[state].output.BlockingRules |= uint32(1) << uint32(ruleIndex)
-					}
-
-				}
-				sigIndex++
-			}
-		}
-
-		queue := make([]int, 0, len(nodes))
-		for _, child := range nodes[0].next {
-			nodes[child].fail = 0
-			queue = append(queue, child)
-		}
-		for head := 0; head < len(queue); head++ {
-			state := queue[head]
-			for char, child := range nodes[state].next {
-				failure := nodes[state].fail
-				for failure != 0 {
-					if _, ok := nodes[failure].next[char]; ok {
-						break
-					}
-					failure = nodes[failure].fail
-				}
-				if fallback, ok := nodes[failure].next[char]; ok && fallback != child {
-					nodes[child].fail = fallback
-				}
-				failOutput := nodes[nodes[child].fail].output
-				nodes[child].output.Matches |= failOutput.Matches
-				nodes[child].output.Rules |= failOutput.Rules
-				nodes[child].output.BlockingRules |= failOutput.BlockingRules
-				queue = append(queue, child)
-			}
-		}
-
-		for state := range nodes {
-			for value := 0; value < 256; value++ {
-				char := byte(value)
-				next := state
-				for next != 0 {
-					if _, ok := nodes[next].next[char]; ok {
-						break
-					}
-					next = nodes[next].fail
-				}
-				if child, ok := nodes[next].next[char]; ok {
-					next = child
-				}
-				output := nodes[next].output
-				if next == 0 && len(nodes[0].next) > 0 {
-					if child, ok := nodes[0].next[char]; ok {
-						next = child
-						output = nodes[next].output
-					}
-				}
-				if next == 0 && output.Matches == 0 {
-					continue
-				}
-				mapState := uint32(state)
-				if mode == 1 {
-					mapState += 512
-				}
-				key := mapState*256 + uint32(value)
-				output.NextState = uint32(next)
-				transitions[key] = output
-			}
-		}
-	}
-	return transitions, nil
-}
-
-func matcherHasV2Tokens(tokens []MatcherToken) bool {
-	for _, token := range tokens {
-		if token.Wildcard != nil || token.Optional != nil || token.Alternation != nil || token.AnyOf != nil {
-			return true
-		}
-		if matcherHasV2Tokens(token.Optional) {
-			return true
-		}
-		for _, branch := range token.Alternation {
-			if matcherHasV2Tokens(branch) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func formValueScopeIDs(rules []RuleFile, ids map[scopeKey]uint32) ([]uint32, error) {
@@ -834,12 +570,9 @@ func formValueScopeIDs(rules []RuleFile, ids map[scopeKey]uint32) ([]uint32, err
 		if r.Enabled == nil || !*r.Enabled {
 			continue
 		}
-		for _, sig := range r.Signatures {
-			sc := sig.Scope
-			if sc == nil {
-				sc = r.Match.Scope
-			}
-			if sc != nil && sc.Type == "http_body_form_value" {
+		for _, pred := range r.Predicates {
+			sc := &pred.Field
+			if sc.Type == "http_body_form_value" {
 				k := scopeKey{sc.Type, scopeRegistryName(sc)}
 				if _, ok := ids[k]; ok {
 					keys = append(keys, k)

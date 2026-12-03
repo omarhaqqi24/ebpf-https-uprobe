@@ -16,7 +16,6 @@
 #define MAX_SCOPE_NAME 64
 #define MAX_SCOPES 16
 #define MAX_FORM_VALUE_SCOPES 13
-#define MAX_SIG_LEN 24
 #define VERDICT_TTL_NS (300ULL * 1000000000ULL)
 
 #define REQUEST_FLAG_UNSUPPORTED  (1U << 0)
@@ -57,28 +56,22 @@ enum verdict_status {
     VERDICT_INCOMPLETE = 3,
 };
 
-#define MAX_SIGNATURES 32
-#define MAX_AUTOMATON_STATES 512
+#define MAX_PREDICATES 32
 #define MAX_SCOPED_STATES 576
 #define MAX_RULES 32
 
-struct signature_pattern {
+struct predicate_config {
     __u32 rule_index;
     __u8 enabled;
-    __u8 case_sensitive;
-    __u8 pattern_len;
-    __u8 pad;
-    char pattern[MAX_SIG_LEN];
+    __u8 pad[3];
 };
-struct automaton_transition {
+struct matcher_transition {
     __u32 next_state;
-    __u32 matched_signatures;
-    __u32 matched_rules;
-    __u32 blocking_rules;
+    __u32 matched_predicates;
 };
 #define MAX_RULE_CLAUSES 16
 struct rule_config {
-    __u32 signature_mask;
+    __u32 predicate_mask;
     __u8 enabled;
     __u8 action;
     __u8 clause_count;
@@ -148,8 +141,8 @@ struct request_event {
     __u32 signature_flags;
     __u32 matched_rules;
     __u32 is_malicious;
-    __u32 first_signature;
-    __u32 matched_signatures;
+    __u32 first_signature; /* compatibility name; bits index predicates */
+    __u32 matched_signatures; /* compatibility name; bits index predicates */
     __u32 correlation_status;
     __u32 inspection_status;
     __u32 tracking_status;
@@ -251,17 +244,16 @@ struct conn_state {
     __u16 request_flags;
     __u16 reported_flags;
     __u16 pad_lengths;
-    __u32 first_signature;
-    __u32 matched_signatures;
+    __u32 first_predicate;
+    __u32 matched_predicates;
     __u32 matched_rules;
     __u32 blocking_rules;
     __u32 rule_seen;
     __u32 scoped_matcher_state;
     __u32 form_value_matcher_state[MAX_FORM_VALUE_SCOPES];
     __u32 active_scope_id;
-    __u32 exact_matcher_state;
-    __u32 folded_matcher_state;
-    char request_scan_window[MAX_SIG_LEN];
+    __u32 http_request_matcher_state;
+    __u32 http_request_scope_id;
     struct scope_key header_scope_key;
     struct scope_key body_scope_key;
     char method[MAX_METHOD_LEN];
@@ -326,25 +318,17 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, MAX_SIGNATURES);
+    __uint(max_entries, MAX_PREDICATES);
     __type(key, __u32);
-    __type(value, struct signature_pattern);
-} signature_patterns SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 262144);
-    __uint(map_flags, BPF_F_NO_PREALLOC);
-    __type(key, __u32);
-    __type(value, struct automaton_transition);
-} automaton_transitions SEC(".maps");
+    __type(value, struct predicate_config);
+} predicate_configs SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_SCOPES * MAX_SCOPED_STATES * 256);
     __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, __u32);
-    __type(value, struct automaton_transition);
+    __type(value, struct matcher_transition);
 } scoped_transitions SEC(".maps");
 struct {
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
@@ -424,10 +408,10 @@ struct predicate_eval_ctx {
 static long record_predicate_cb(__u32 index, void *opaque)
 {
     struct predicate_eval_ctx *ctx = opaque;
-    if (index >= MAX_SIGNATURES) return 1;
+    if (index >= MAX_PREDICATES) return 1;
     __u32 bit = 1U << index;
     if (!(ctx->predicates & bit)) return 0;
-    struct signature_pattern *sig = bpf_map_lookup_elem(&signature_patterns, &index);
+    struct predicate_config *sig = bpf_map_lookup_elem(&predicate_configs, &index);
     if (!sig || !sig->enabled || sig->rule_index >= MAX_RULES) return 0;
     __u32 rule_index = sig->rule_index;
     struct rule_config *cfg = bpf_map_lookup_elem(&rule_configs, &rule_index);
@@ -450,7 +434,7 @@ static long record_predicate_cb(__u32 index, void *opaque)
 static __always_inline __u32 record_predicate_matches(struct conn_state *state, __u32 predicates)
 {
     struct predicate_eval_ctx ctx = { .state = state, .predicates = predicates };
-    bpf_loop(MAX_SIGNATURES, record_predicate_cb, &ctx, 0);
+    bpf_loop(MAX_PREDICATES, record_predicate_cb, &ctx, 0);
     state->matched_rules |= ctx.matched_rules;
     state->blocking_rules |= ctx.blocked_rules;
     return ctx.matched_rules;
@@ -491,14 +475,14 @@ static __noinline void inspect_scoped_byte_state(struct parser_ctx *ctx, __u32 s
     if (!scope_id) return;
     struct conn_state *state=ctx->state;
     __u32 key=(scope_id*MAX_SCOPED_STATES+*matcher_state)*256+(__u8)c;
-    struct automaton_transition *tr=bpf_map_lookup_elem(&scoped_transitions,&key);
+    struct matcher_transition *tr=bpf_map_lookup_elem(&scoped_transitions,&key);
     __u32 next=0,matches=0;
-    if(tr){next=tr->next_state;matches=tr->matched_signatures;}
+    if(tr){next=tr->next_state;matches=tr->matched_predicates;}
     *matcher_state=next;
     if(!matches)return;
-    state->matched_signatures |= matches;
+    state->matched_predicates |= matches;
     record_predicate_matches(state, matches);
-    if (!state->first_signature) state->first_signature = matches;
+    if (!state->first_predicate) state->first_predicate = matches;
     state->is_malicious = state->matched_rules != 0;
     update_request_verdict(ctx, state->is_malicious ? VERDICT_MALICIOUS : VERDICT_PENDING,
         state->correlation_known ? CORRELATION_RELIABLE : CORRELATION_UNKNOWN,
@@ -632,7 +616,7 @@ static __always_inline void emit_detection(struct parser_ctx *ctx, __u32 sig,
     event->requested_len = read_ctx->requested_len;
     event->ret_len = read_ctx->ret_len;
     event->scanned_len = read_ctx->current_chunk_len;
-    event->signature_flags = sig;
+    event->signature_flags = sig; /* compatibility field contains predicate bits */
     event->matched_rules = rule_mask;
     event->request_sequence = (correlated || (ctx->state->parser_mode != PARSER_DISABLED && ctx->state->request_started)) ? ctx->state->active_request_sequence : 0;
     event->first_signature = sig;
@@ -650,44 +634,9 @@ static __always_inline void emit_detection(struct parser_ctx *ctx, __u32 sig,
 
 static __always_inline void inspect_request_byte(struct parser_ctx *ctx, char c)
 {
-    struct conn_state *state = ctx->state;
-    __u32 key = state->exact_matcher_state * 256 + (__u8)c;
-    struct automaton_transition *exact = bpf_map_lookup_elem(&automaton_transitions, &key);
-    __u32 exact_next = 0, exact_sigs = 0;
-    if (exact) {
-        exact_next = exact->next_state;
-        exact_sigs = exact->matched_signatures;
-
-    }
-    state->exact_matcher_state = exact_next;
-
-    __u32 folded_key = (MAX_AUTOMATON_STATES + state->folded_matcher_state) * 256 +
-                       (__u8)lower_ascii(c);
-    struct automaton_transition *folded = bpf_map_lookup_elem(&automaton_transitions, &folded_key);
-    __u32 folded_next = 0, folded_sigs = 0;
-    if (folded) {
-        folded_next = folded->next_state;
-        folded_sigs = folded->matched_signatures;
-
-    }
-    state->folded_matcher_state = folded_next;
-
-    __u32 matches = exact_sigs | folded_sigs;
-    if (!matches)
-        return;
-    if (state->parser_mode != PARSER_DISABLED && state->request_started) {
-        state->matched_signatures |= matches;
-        if (!state->first_signature) state->first_signature = matches;
-        record_predicate_matches(state, matches);
-        state->is_malicious = state->matched_rules != 0;
-        update_request_verdict(ctx, state->is_malicious ? VERDICT_MALICIOUS : VERDICT_PENDING,
-            state->correlation_known ? CORRELATION_RELIABLE : CORRELATION_UNKNOWN,
-            INSPECTION_INCOMPLETE, TRACKING_INCOMPLETE);
-        emit_detection(ctx, matches, state->matched_rules, state->is_malicious,
-                       state->correlation_known);
-    } else {
-        emit_detection(ctx, matches, 0, 0, 0);
-    }
+    struct conn_state *state=ctx->state;
+    if(state->http_request_scope_id)
+        inspect_scoped_byte_state(ctx,state->http_request_scope_id,c,&state->http_request_matcher_state);
 }
 
 static __always_inline struct request_counters *get_request_counters(void)
@@ -745,8 +694,9 @@ static __always_inline void reset_request(struct conn_state *state)
 {
     state->parser_mode = PARSER_REQUEST_LINE;
     state->request_length = 0;
-    state->exact_matcher_state = 0;
-    state->folded_matcher_state = 0;
+    state->http_request_matcher_state = 0;
+    struct scope_key request_key = {.prefix_len=32,.kind=4,.name_len=0,.pad=0};
+    state->http_request_scope_id = lookup_scope(&request_key);
     state->body_remaining = 0;
     state->line_len = 0;
     state->header_name_len = 0;
@@ -781,13 +731,12 @@ static __always_inline void reset_request(struct conn_state *state)
     state->correlation_known = 1;
     state->request_flags = 0;
     state->reported_flags = 0;
-    state->first_signature = 0;
-    state->matched_signatures = 0;
+    state->first_predicate = 0;
+    state->matched_predicates = 0;
     state->matched_rules = 0;
     state->blocking_rules = 0;
     state->rule_seen = 0;
     state->scoped_matcher_state = 0;
-    __builtin_memset(state->request_scan_window, 0, sizeof(state->request_scan_window));
 }
 
 static __always_inline int emit_request(struct parser_ctx *ctx, __u16 flags,
@@ -812,11 +761,11 @@ static __always_inline int emit_request(struct parser_ctx *ctx, __u16 flags,
     event->flags = flags;
     event->request_sequence = ctx->state->correlation_known ?
         ctx->state->active_request_sequence : 0;
-    event->signature_flags = ctx->state->matched_signatures;
+    event->signature_flags = ctx->state->matched_predicates; /* compatibility field contains predicate bits */
     event->matched_rules = ctx->state->matched_rules;
     event->is_malicious = ctx->state->is_malicious;
-    event->first_signature = ctx->state->first_signature;
-    event->matched_signatures = ctx->state->matched_signatures;
+    event->first_signature = ctx->state->first_predicate;
+    event->matched_signatures = ctx->state->matched_predicates;
     event->correlation_status = ctx->state->correlation_known ?
         CORRELATION_RELIABLE : CORRELATION_UNKNOWN;
     event->inspection_status = complete ? INSPECTION_COMPLETE : INSPECTION_INCOMPLETE;

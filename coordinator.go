@@ -87,7 +87,7 @@ func (c *requestCoordinator) acceptKernelEvent(event RequestEvent) {
 			return
 		}
 		req := parsedHTTPRequest{Sequence: event.RequestSequence, Method: string(event.Method[:minInt(int(event.MethodLength), len(event.Method))]), URI: string(event.URI[:minInt(int(event.URILength), len(event.URI))]), Version: string(event.HTTPVersion[:minInt(int(event.HTTPVersionLength), len(event.HTTPVersion))]), Complete: false, Reliable: false, Timestamp: time.Now().UTC(), Flags: requestFlagNames(event.Flags)}
-		rec := c.recordFromParsed(req, event.TGID, event.SSL, event.RequestSequence, event.IsMalicious != 0, ruleNames(event.MatchedRules), signatureNames(event.MatchedSignatures), false)
+		rec := c.recordFromParsed(req, event.TGID, event.SSL, event.RequestSequence, event.IsMalicious != 0, ruleNames(event.MatchedRules), predicateNames(event.MatchedSignatures), false)
 		rec.TimestampMonotonic = event.TimestampNS
 		rec.Tracking.Status = "incomplete"
 		if event.Flags&requestFlagUnsupported != 0 {
@@ -138,7 +138,7 @@ func (c *requestCoordinator) tryFinalizeLocked(key correlationKey) {
 	ruleMask := k.event.MatchedRules | d.rules
 	malicious := k.event.IsMalicious != 0 || d.malicious || ruleMask != 0
 	rules := ruleNames(ruleMask)
-	sigs := signatureNames(sigMask)
+	sigs := predicateNames(sigMask)
 	record := c.recordFromParsed(p.request, key.TGID, key.SSL, key.Seq, malicious, rules, sigs, true)
 	if okK {
 		record.TimestampMonotonic = k.event.TimestampNS
@@ -164,7 +164,7 @@ func (c *requestCoordinator) writeMaliciousLocked(key correlationKey, req parsed
 	}
 	c.maliciousDone[key] = time.Now()
 	rules := ruleNames(ruleMask)
-	sigs := signatureNames(sigMask)
+	sigs := predicateNames(sigMask)
 	severity := "unknown"
 	var levels []string
 	for bit, label := range ruleLabels {
@@ -203,7 +203,7 @@ func (c *requestCoordinator) pruneLocked() {
 				d := c.detections[key]
 				malicious := d.malicious && d.correlated
 				record := c.recordFromParsed(p.request, key.TGID, key.SSL, key.Seq,
-					malicious, ruleNames(d.rules), signatureNames(d.signatures), p.request.Reliable)
+					malicious, ruleNames(d.rules), predicateNames(d.signatures), p.request.Reliable)
 				record.Tracking.Flags = append(record.Tracking.Flags, "request_summary_event_missing")
 				c.logger.WriteRequest(record)
 				if malicious {
@@ -227,7 +227,7 @@ func (c *requestCoordinator) pruneLocked() {
 		if now.Sub(k.added) > c.ttl {
 			e := k.event
 			req := parsedHTTPRequest{Method: string(e.Method[:minInt(int(e.MethodLength), len(e.Method))]), URI: string(e.URI[:minInt(int(e.URILength), len(e.URI))]), Version: string(e.HTTPVersion[:minInt(int(e.HTTPVersionLength), len(e.HTTPVersion))]), Complete: false, Reliable: false, Timestamp: now.UTC(), Flags: append(requestFlagNames(e.Flags), "raw_capture_or_correlation_missing")}
-			record := c.recordFromParsed(req, e.TGID, e.SSL, e.RequestSequence, e.IsMalicious != 0, ruleNames(e.MatchedRules), signatureNames(e.MatchedSignatures), false)
+			record := c.recordFromParsed(req, e.TGID, e.SSL, e.RequestSequence, e.IsMalicious != 0, ruleNames(e.MatchedRules), predicateNames(e.MatchedSignatures), false)
 			record.TimestampMonotonic = e.TimestampNS
 			record.Tracking.Status = "incomplete"
 			record.Tracking.Correlation = "unknown"

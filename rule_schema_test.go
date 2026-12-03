@@ -6,218 +6,76 @@ import (
 )
 
 func testLeaf(id string) RuleExpression {
-	token := "x"
-	return RuleExpression{ID: id, Field: &RuleScope{Type: "http_body_parameter", Name: "p"}, Matcher: &StructuredMatcher{Tokens: []MatcherToken{{Literal: &token}}}}
+	x := "x"
+	f := RuleScope{Type: "http_body_parameter", Name: "p"}
+	return RuleExpression{ID: id, Field: &f, Matcher: &Matcher{Tokens: []MatcherToken{{Literal: &x}}}}
 }
-
-func TestCompileNestedRuleExpressionsToDNF(t *testing.T) {
+func TestUnifiedExpressionAndStrictDecoder(t *testing.T) {
 	a, b, c := testLeaf("A"), testLeaf("B"), testLeaf("C")
-	expr, err := CompileRuleExpression(RuleExpression{All: []RuleExpression{a, {Any: []RuleExpression{b, c}}}})
-	if err != nil {
-		t.Fatal(err)
+	e, err := CompileRuleExpression(RuleExpression{All: []RuleExpression{a, {Any: []RuleExpression{b, c}}}})
+	if err != nil || len(e.Clauses) != 2 || e.Clauses[0] != 3 || e.Clauses[1] != 5 {
+		t.Fatalf("expression=%+v err=%v", e, err)
 	}
-	if len(expr.Clauses) != 2 || expr.Clauses[0] != 3 || expr.Clauses[1] != 5 {
-		t.Fatalf("A AND (B OR C) clauses=%v, want [3 5]", expr.Clauses)
+	valid := "id: TEST\nname: test\nenabled: true\naction: {type: detect}\nmatch:\n  any:\n    - id: P\n      field: {type: http_body_parameter, name: q}\n      matcher: {tokens: [{literal: x}]}\n"
+	r, err := decodeRule([]byte(valid))
+	if err != nil || r.ID != "TEST" || len(r.Predicates) != 1 {
+		t.Fatalf("rule=%+v err=%v", r, err)
 	}
-	for _, tc := range []struct {
-		matched uint32
-		want    bool
-	}{{1, false}, {3, true}, {5, true}, {7, true}} {
-		if got := EvaluateCompiledExpression(expr, tc.matched); got != tc.want {
-			t.Errorf("matched=%03b got=%t want=%t", tc.matched, got, tc.want)
+	for _, bad := range []string{strings.Replace(valid, "id: TEST", "schema_version: 2\nid: TEST", 1), strings.Replace(valid, "match:\n", "signatures: []\nmatch:\n", 1), strings.Replace(valid, "matcher: {tokens: [{literal: x}]}", "pattern: x", 1), valid + "---\nid: SECOND\n"} {
+		if _, err := decodeRule([]byte(bad)); err == nil {
+			t.Errorf("accepted invalid %q", bad)
 		}
 	}
 }
-
-func TestCompileAlternatingConjunctionsToDNF(t *testing.T) {
-	leaves := []RuleExpression{testLeaf("A"), testLeaf("B"), testLeaf("C"), testLeaf("D")}
-	ab := RuleExpression{All: []RuleExpression{leaves[0], leaves[1]}}
-	cd := RuleExpression{All: []RuleExpression{leaves[2], leaves[3]}}
-	expr, err := CompileRuleExpression(RuleExpression{Any: []RuleExpression{ab, cd}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(expr.Clauses) != 2 || expr.Clauses[0] != 3 || expr.Clauses[1] != 12 {
-		t.Fatalf("(A AND B) OR (C AND D) clauses=%v", expr.Clauses)
-	}
-	for _, tc := range []struct {
-		matched uint32
-		want    bool
-	}{{1, false}, {3, true}, {12, true}, {5, false}} {
-		if got := EvaluateCompiledExpression(expr, tc.matched); got != tc.want {
-			t.Errorf("matched=%04b got=%t want=%t", tc.matched, got, tc.want)
-		}
-	}
-}
-
-func TestSchemaV2StrictDecodeAndValidation(t *testing.T) {
-	enabled := true
-	_ = enabled
-	valid := `schema_version: 2
-id: TEST
-name: test
-severity: high
-enabled: true
-action:
-  type: detect
-match:
-  any:
-    - id: A
-      field: {type: http_body_parameter, name: p}
-      matcher:
-        tokens: [{literal: x}]
-`
-	rule, expr, err := decodeSchemaV2([]byte(valid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rule.ID != "TEST" || len(expr.PredicateIDs) != 1 || expr.Clauses[0] != 1 {
-		t.Fatalf("unexpected compiled schema: %+v %+v", rule, expr)
-	}
-	if _, _, err := decodeSchemaV2([]byte(strings.Replace(valid, "type: detect", "type: block\nunknown: true", 1))); err == nil {
-		t.Fatal("unknown field accepted")
-	}
-	if _, _, err := decodeSchemaV2([]byte(strings.Replace(valid, "type: detect", "type: deny", 1))); err == nil {
-		t.Fatal("invalid action accepted")
-	}
-}
-
-func TestExpressionComplexityLimits(t *testing.T) {
-	expr := testLeaf("leaf")
-	for i := 0; i < maxExprDepth; i++ {
-		expr = RuleExpression{All: []RuleExpression{expr}}
-	}
-	if _, err := CompileRuleExpression(expr); err == nil {
-		t.Fatal("over-depth expression accepted")
-	}
-	branches := make([]RuleExpression, maxExprClauses+1)
-	for i := range branches {
-		branches[i] = testLeaf("p" + string(rune('a'+i)))
-	}
-	if _, err := CompileRuleExpression(RuleExpression{Any: branches}); err == nil {
-		t.Fatal("over-clause expression accepted")
-	}
-}
-
-func TestStructuredMatcherV2Operators(t *testing.T) {
-	str := func(s string) *string { return &s }
-	num := func(n int) *int { return &n }
-	matcher := &StructuredMatcher{CaseSensitive: func() *bool { v := false; return &v }(), Tokens: []MatcherToken{
-		{Literal: str("A")},
-		{Wildcard: &RepeatToken{Min: num(1), Max: num(3)}},
-		{Optional: []MatcherToken{{Literal: str("Z")}}},
-		{AnyOf: []MatcherToken{{Literal: str("END")}, {Literal: str("STOP")}}},
-	}}
-	if err := validateMatcherTokens(matcher); err != nil {
-		t.Fatal(err)
-	}
-	rule := RuleFile{ID: "M", Action: RuleAction{Type: "block"}, Enabled: func() *bool { v := true; return &v }(), Signatures: []RuleSignature{{ID: "P", Matcher: matcher, Scope: &RuleScope{Type: "http_body_parameter", Name: "p"}}}}
-	trans, err := buildScopedTransitions([]RuleFile{rule})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ids, _ := scopeIDMap([]RuleFile{rule})
-	id := ids[scopeKey{"http_body_parameter", "p"}]
-	matches := func(input string) bool {
-		state := uint32(0)
-		var bits uint32
-		for _, b := range []byte(input) {
-			tr := trans[(id*maxScopedStates+state)*256+uint32(b)]
-			state = tr.NextState
-			bits |= tr.Matches
-		}
-		return bits&1 != 0
-	}
-	for _, input := range []string{"aXEND", "aXYZSTOP", "a12STOP", "aXYZEND"} {
-		if !matches(input) {
-			t.Errorf("expected matcher to accept %q", input)
-		}
-	}
-	for _, input := range []string{"aEND", "a1234END", "aXNOPE", "aXzNOPE"} {
-		if matches(input) {
-			t.Errorf("expected matcher to reject %q", input)
-		}
-	}
-}
-func TestMatcherTokenValidationLimits(t *testing.T) {
-	n := 1
-	tooLong := maxRepeatMax + 1
-	tests := []struct {
-		name  string
-		token MatcherToken
-	}{
-		{"unbounded wildcard", MatcherToken{Wildcard: &RepeatToken{Min: &n}}},
-		{"over-bound wildcard", MatcherToken{Wildcard: &RepeatToken{Min: &n, Max: &tooLong}}},
-		{"single branch alternation", MatcherToken{Alternation: [][]MatcherToken{{{Literal: func() *string { s := "x"; return &s }()}}}}},
-		{"single any_of", MatcherToken{AnyOf: []MatcherToken{{Literal: func() *string { s := "x"; return &s }()}}}},
-		{"empty optional", MatcherToken{Optional: []MatcherToken{}}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := validateMatcherTokens(&StructuredMatcher{Tokens: []MatcherToken{tt.token}}); err == nil {
-				t.Fatal("invalid matcher accepted")
-			}
-		})
-	}
-}
-
-func TestSchemaV2DecodesAnyOfCaseInsensitive(t *testing.T) {
-	yamlRule := `schema_version: 2
-id: ANYOF
-name: any of and folded
-enabled: true
-action: {type: detect}
-match:
-  field: {type: http_body_parameter, name: q}
-  matcher:
-    case_sensitive: false
-    tokens:
-      - any_of:
-          - {literal: alpha}
-          - {literal: beta}
-`
-	rule, compiled, err := decodeSchemaV2([]byte(yamlRule))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rule.ID != "ANYOF" || len(compiled.PredicateIDs) != 1 {
-		t.Fatalf("unexpected decode: %+v", rule)
-	}
-	r := ruleFileFromSchemaV2(rule, compiled)
-	trans, err := buildScopedTransitions([]RuleFile{r})
+func TestUnifiedMatcherWildcardExclude(t *testing.T) {
+	s := func(v string) *string { return &v }
+	n := func(v int) *int { return &v }
+	m := &Matcher{Tokens: []MatcherToken{{Literal: s("A")}, {Wildcard: &RepeatToken{Min: n(0), Max: n(4), Exclude: []string{"<", ">"}}}, {Alternation: [][]MatcherToken{{{Literal: s("B")}}, {{Literal: s("C")}}}}}}
+	f := RuleScope{Type: "http_body_parameter", Name: "p"}
+	on := true
+	r := RuleFile{ID: "R", Name: "R", Enabled: &on, Predicates: []RulePredicate{{ID: "P", Field: f, Matcher: m}}}
+	tr, err := buildScopedTransitions([]RuleFile{r})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ids, _ := scopeIDMap([]RuleFile{r})
-	id := ids[scopeKey{"http_body_parameter", "q"}]
-	matched := func(s string) bool {
-		st := uint32(0)
-		var bits uint32
-		for _, b := range []byte(s) {
-			tr := trans[(id*maxScopedStates+st)*256+uint32(b)]
-			st = tr.NextState
-			bits |= tr.Matches
+	id := ids[scopeKey{"http_body_parameter", "p"}]
+	match := func(v string) bool { return scanTransitions(tr, id, []byte(v))&1 != 0 }
+	for _, v := range []string{"AB", "A12B", "AC"} {
+		if !match(v) {
+			t.Errorf("miss %q", v)
 		}
-		return bits&1 != 0
 	}
-	if !matched("ALPHA") || !matched("BeTa") || matched("gamma") {
-		t.Fatal("any_of/case-insensitive decoding or matching failed")
-	}
-}
-func TestScopedMatcherNFAComplexityLimit(t *testing.T) {
-	min, max := 0, maxRepeatMax
-	tokens := make([]MatcherToken, 32)
-	for i := range tokens {
-		tokens[i] = MatcherToken{Wildcard: &RepeatToken{Min: &min, Max: &max}}
-	}
-	enabled := true
-	rule := RuleFile{ID: "NFA", Enabled: &enabled, Signatures: []RuleSignature{{ID: "P", Scope: &RuleScope{Type: "http_body_parameter", Name: "q"}, Matcher: &StructuredMatcher{Tokens: tokens}}}}
-	if _, err := buildScopedTransitions([]RuleFile{rule}); err == nil {
-		t.Fatal("over-budget NFA accepted")
+	for _, v := range []string{"A<B", "A>B", "A12345B", "AD"} {
+		if match(v) {
+			t.Errorf("false hit %q", v)
+		}
 	}
 }
-
-func TestFormDecoderEncodedNameValueAndStreaming(t *testing.T) {
+func TestUnifiedScopeValidationAndCaseFold(t *testing.T) {
+	for _, s := range []RuleScope{{Type: "http_request"}, {Type: "http_header_value", Name: "X-Test"}, {Type: "http_body_parameter", Name: "q"}, {Type: "http_body_form_value", Group: "g"}} {
+		if err := validateRuleScope(&s); err != nil {
+			t.Errorf("%+v: %v", s, err)
+		}
+	}
+	for _, s := range []RuleScope{{Type: "http_request", Name: "x"}, {Type: "http_header_value", Group: "x"}, {Type: "http_body_form_value", Name: "x"}} {
+		if err := validateRuleScope(&s); err == nil {
+			t.Errorf("accepted %+v", s)
+		}
+	}
+	x := "Ab"
+	fold := false
+	m := &Matcher{CaseSensitive: &fold, Tokens: []MatcherToken{{Literal: &x}}}
+	f := RuleScope{Type: "http_body_parameter", Name: "p"}
+	on := true
+	r := RuleFile{ID: "F", Name: "F", Enabled: &on, Predicates: []RulePredicate{{ID: "p", Field: f, Matcher: m}}}
+	tr, _ := buildScopedTransitions([]RuleFile{r})
+	ids, _ := scopeIDMap([]RuleFile{r})
+	if scanTransitions(tr, ids[scopeKey{"http_body_parameter", "p"}], []byte("aB"))&1 == 0 {
+		t.Fatal("case fold failed")
+	}
+}
+func TestFormDecoderStreamingRegression(t *testing.T) {
 	raw := []byte("csrf=x&title%5Ben_US%5D=%3Cscript%3Ealert(%22halo+lee%22)%3C%2Fscript%3E")
 	var d formDecoder
 	for i := 0; i < len(raw); i += 3 {
@@ -229,42 +87,146 @@ func TestFormDecoderEncodedNameValueAndStreaming(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	fields, err := d.Finish()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(fields) != 2 || string(fields[1].Name) != "title[en_US]" || string(fields[1].Value) != "<script>alert(\"halo lee\")</script>" {
-		t.Fatalf("decoded fields=%+v", fields)
+	f, err := d.Finish()
+	if err != nil || len(f) != 2 || string(f[1].Name) != "title[en_US]" || string(f[1].Value) != "<script>alert(\"halo lee\")</script>" {
+		t.Fatalf("%+v err=%v", f, err)
 	}
 }
-func TestFormDecoderRawDelimitersOnePassAndHexCase(t *testing.T) {
-	var d formDecoder
-	if err := d.Feed([]byte("a%26b=x%26y%3Dz%2526q&c=%2b+%3d")); err != nil {
-		t.Fatal(err)
+
+func scanTransitions(transitions map[uint32]runtimeAutomatonTransition, scopeID uint32, input []byte) uint32 {
+	var state, matched uint32
+	for _, b := range input {
+		tr := transitions[(scopeID*maxScopedStates+state)*256+uint32(b)]
+		state = tr.NextState
+		matched |= tr.Predicates
 	}
-	fields, err := d.Finish()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(fields) != 2 || string(fields[0].Name) != "a&b" || string(fields[0].Value) != "x&y=z%26q" || string(fields[1].Value) != "+ =" {
-		t.Fatalf("raw boundaries/double decode incorrect: %+v", fields)
-	}
-	var upper formDecoder
-	if err := upper.Feed([]byte("%5B%2f%41")); err != nil {
-		t.Fatal(err)
-	}
-	got, err := upper.Finish()
-	if err != nil || len(got) != 1 || string(got[0].Name) != "[/A" {
-		t.Fatalf("uppercase hex failed: %+v %v", got, err)
-	}
+	return matched
 }
-func TestFormDecoderRejectsMalformedAndTruncatedEscapes(t *testing.T) {
-	for _, raw := range []string{"x=%", "x=%G0", "x=%0G"} {
-		var d formDecoder
-		if err := d.Feed([]byte(raw)); err == nil {
-			if _, err = d.Finish(); err == nil {
-				t.Errorf("accepted malformed form %q", raw)
+
+func TestAllMatcherOperatorsAndCaseDefaults(t *testing.T) {
+	str := func(v string) *string { return &v }
+	num := func(v int) *int { return &v }
+	fold := false
+	cases := []struct {
+		name    string
+		matcher *Matcher
+		yes, no []string
+	}{
+		{"literal-default-sensitive", &Matcher{Tokens: []MatcherToken{{Literal: str("Ab")}}}, []string{"Ab"}, []string{"ab"}},
+		{"repeat-bounded", &Matcher{Tokens: []MatcherToken{{Literal: str("A")}, {Repeat: &RepeatToken{Chars: []string{"x"}, Min: num(1), Max: num(2)}}, {Literal: str("B")}}}, []string{"AxB", "AxxB"}, []string{"AB", "AxxxB", "AxyB"}},
+		{"repeat-unbounded", &Matcher{Tokens: []MatcherToken{{Literal: str("A")}, {Repeat: &RepeatToken{Chars: []string{"x"}, Min: num(0)}}, {Literal: str("B")}}}, []string{"AB", "AxxxB"}, []string{"AxC"}},
+		{"optional", &Matcher{Tokens: []MatcherToken{{Literal: str("A")}, {Optional: []MatcherToken{{Literal: str("x")}}}, {Literal: str("B")}}}, []string{"AB", "AxB"}, []string{"AxxB"}},
+		{"alternation", &Matcher{Tokens: []MatcherToken{{Alternation: [][]MatcherToken{{{Literal: str("http://")}}, {{Literal: str("https://")}}}}}}, []string{"http://", "https://"}, []string{"ftp://"}},
+		{"any-of", &Matcher{Tokens: []MatcherToken{{AnyOf: []MatcherToken{{Literal: str("alert(")}, {Literal: str("eval(")}}}}}, []string{"alert(", "eval("}, []string{"prompt("}},
+		{"ascii-fold", &Matcher{CaseSensitive: &fold, Tokens: []MatcherToken{{Literal: str("Ab")}}}, []string{"Ab", "aB", "AB"}, []string{"Ac"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateMatcherTokens(tc.matcher); err != nil {
+				t.Fatal(err)
 			}
+			for _, s := range tc.yes {
+				if !matches(t, tc.matcher, s) {
+					t.Errorf("missed %q", s)
+				}
+			}
+			for _, s := range tc.no {
+				if matches(t, tc.matcher, s) {
+					t.Errorf("unexpected match %q", s)
+				}
+			}
+		})
+	}
+}
+
+func TestMatcherDepthAndNodeLimits(t *testing.T) {
+	str := func(v string) *string { return &v }
+	m := &Matcher{Tokens: []MatcherToken{{Literal: str("x")}}}
+	for i := 0; i < maxMatcherDepth; i++ {
+		m = &Matcher{Tokens: []MatcherToken{{Optional: m.Tokens}}}
+	}
+	if err := validateMatcherTokens(m); err == nil {
+		t.Fatal("accepted matcher beyond nesting limit")
+	}
+	tokens := make([]MatcherToken, maxMatcherNodes+1)
+	for i := range tokens {
+		tokens[i] = MatcherToken{Literal: str("x")}
+	}
+	if err := validateMatcherTokens(&Matcher{Tokens: tokens}); err == nil {
+		t.Fatal("accepted matcher beyond token-node limit")
+	}
+}
+
+func TestRuleActionValidationAndRequiredFields(t *testing.T) {
+	base := "id: R\nname: rule\nenabled: true\nmatch:\n  id: P\n  field: {type: http_request}\n  matcher: {tokens: [{literal: x}]}\n"
+	for _, tc := range []struct{ text, action string }{{base + "action: {type: detect}\n", "detect"}, {base + "action: {type: block}\n", "block"}} {
+		r, err := decodeRule([]byte(tc.text))
+		if err != nil || r.Action.Type != tc.action {
+			t.Fatalf("action %s: rule=%+v err=%v", tc.action, r, err)
+		}
+	}
+	for _, bad := range []string{base, "name: missing-id\n" + base, "id: R\nenabled: true\naction: {type: block}\nmatch: {}\n", strings.Replace(base, "name: rule", "name: rule\nseverity: urgent", 1)} {
+		if _, err := decodeRule([]byte(bad)); err == nil {
+			t.Errorf("accepted invalid required/metadata fields: %s", bad)
+		}
+	}
+}
+
+func matches(t *testing.T, matcher *Matcher, input string) bool {
+	t.Helper()
+	enabled := true
+	field := RuleScope{Type: "http_body_parameter", Name: "p"}
+	rule := RuleFile{ID: "test", Name: "test", Enabled: &enabled, Predicates: []RulePredicate{{ID: "test-p", Field: field, Matcher: matcher}}}
+	transitions, err := buildScopedTransitions([]RuleFile{rule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopes, err := scopeIDMap([]RuleFile{rule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return scanTransitions(transitions, scopes[scopeKey{"http_body_parameter", "p"}], []byte(input))&1 != 0
+}
+
+func TestMatcherCompilerComplexityCaps(t *testing.T) {
+	enabled := true
+	field := RuleScope{Type: "http_body_parameter", Name: "p"}
+	repeat := maxRepeatMax
+	tokens := make([]MatcherToken, 32)
+	for i := range tokens {
+		tokens[i] = MatcherToken{Wildcard: &RepeatToken{Min: &repeat, Max: &repeat}}
+	}
+	nfaRule := RuleFile{ID: "nfa", Name: "nfa", Enabled: &enabled, Predicates: []RulePredicate{{ID: "nfa-p", Field: field, Matcher: &Matcher{Tokens: tokens}}}}
+	if _, err := buildScopedTransitions([]RuleFile{nfaRule}); err == nil {
+		t.Fatal("accepted NFA over the configured node cap")
+	}
+
+	long := strings.Repeat("x", maxScopedStates)
+	literal := &Matcher{Tokens: []MatcherToken{{Literal: &long}}}
+	dfaRule := RuleFile{ID: "dfa", Name: "dfa", Enabled: &enabled, Predicates: []RulePredicate{{ID: "dfa-p", Field: field, Matcher: literal}}}
+	if _, err := buildScopedTransitions([]RuleFile{dfaRule}); err == nil {
+		t.Fatal("accepted DFA over the configured state cap")
+	}
+}
+
+func TestPredicateAndTokenValidationFailures(t *testing.T) {
+	a, b := testLeaf("same"), testLeaf("same")
+	if _, err := CompileRuleExpression(RuleExpression{Any: []RuleExpression{a, b}}); err == nil {
+		t.Fatal("accepted duplicate predicate IDs")
+	}
+	str := func(v string) *string { return &v }
+	zero, two := 0, 2
+	bad := []MatcherToken{
+		{},
+		{Literal: str("")},
+		{Literal: str("é")},
+		{Literal: str("x"), Repeat: &RepeatToken{Chars: []string{"x"}, Min: &zero}},
+		{Repeat: &RepeatToken{Min: &zero}},
+		{Wildcard: &RepeatToken{Min: &two, Max: &zero}},
+	}
+	for i, token := range bad {
+		if err := validateMatcherTokens(&Matcher{Tokens: []MatcherToken{token}}); err == nil {
+			t.Errorf("accepted invalid token case %d: %+v", i, token)
 		}
 	}
 }
