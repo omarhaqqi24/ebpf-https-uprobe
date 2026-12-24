@@ -11,12 +11,12 @@ match:
       matcher: {case_sensitive: true, tokens: [{literal: "text/x-php"}]}
     - id: EMBED-TAG
       field: {type: http_request}
-      matcher: {case_sensitive: true, tokens: [{literal: "<embed"}]}
+      matcher: {case_sensitive: false, tokens: [{literal: "<embed"}]}
     - id: BASE64-ATTR-DOUBLE-QUOTED
       field: {type: http_request}
-      matcher: {case_sensitive: true, tokens: [{literal: 'encoding="base64"'}]}
+      matcher: {case_sensitive: false, tokens: [{literal: 'encoding="base64"'}]}
     - id: BASE64-ATTR-SINGLE-QUOTED
       field: {type: http_request}
-      matcher: {case_sensitive: true, tokens: [{literal: "encoding='base64'"}]}
+      matcher: {case_sensitive: false, tokens: [{literal: "encoding='base64'"}]}
 action:
   type: detect
